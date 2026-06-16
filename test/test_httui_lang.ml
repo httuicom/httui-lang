@@ -721,6 +721,52 @@ let () =
   check "http block emits no sql tokens"
     (not (has_sql_kind toks Httui_lang.Semantic_tokens.Sql_keyword));
 
+  (* --- refs embedded inside SQL (db-* blocks) --- *)
+  let sql_ref_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```db-postgres\n\
+     SELECT * FROM t WHERE id = {{req1.response.body.id}}\n\
+     ```\n"
+  in
+  let sql_ref_blocks = Httui_lang.Fence_scanner.scan sql_ref_doc in
+  let sql_ref_toks = Httui_lang.Semantic_tokens.of_blocks sql_ref_blocks in
+  let ref_name_start =
+    let i = ref 0 and needle = "{{req1" in
+    let rec find j =
+      if j + String.length needle > String.length sql_ref_doc then -1
+      else if String.sub sql_ref_doc j (String.length needle) = needle then
+        j + 2
+      else find (j + 1)
+    in
+    i := find 0;
+    !i
+  in
+  check "ref name inside SQL is an alias token, not a SQL identifier"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Alias
+         && (not t.declaration)
+         && String.sub sql_ref_doc t.t_start (t.t_stop - t.t_start) = "req1")
+       sql_ref_toks);
+  check "ref path segment inside SQL carries a ref_path token"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Ref_path
+         && String.sub sql_ref_doc t.t_start (t.t_stop - t.t_start) = "body")
+       sql_ref_toks);
+  check "SQL highlight does not paint over the embedded ref (holes carved out)"
+    (List.for_all
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         match t.kind with
+         | Httui_lang.Semantic_tokens.Sql_keyword | Sql_identifier | Sql_string
+         | Sql_number | Sql_comment ->
+             (* no SQL token may start at or after the ref name start *)
+             t.t_start < ref_name_start
+         | _ -> true)
+       sql_ref_toks);
+
   (* --- schema-aware SQL completion --- *)
   let sql_tables =
     Httui_lang.Sql.
