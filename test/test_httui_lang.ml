@@ -177,6 +177,44 @@ let () =
          has 0)
   | None -> check "hover marks secret env var" false);
 
+  let has hay needle =
+    let n = String.length needle in
+    let rec go i =
+      i + n <= String.length hay && (String.sub hay i n = needle || go (i + 1))
+    in
+    go 0
+  in
+  let value_doc = "```http alias=a\nGET /{{BASE_URL}}/{{API_TOKEN}}\n```\n" in
+  let value_blocks = Httui_lang.Fence_scanner.scan value_doc in
+  let hover_md ?env_name ~env_values offset =
+    match
+      Httui_lang.Analyze.hover_at
+        ~env_keys:[ ("BASE_URL", false); ("API_TOKEN", true) ]
+        ?env_name ~env_values value_blocks ~offset
+    with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  let with_value =
+    hover_md ~env_name:"dev" ~env_values:[ ("BASE_URL", "https://x.dev") ] 23
+  in
+  check "env hover shows the value and the env name"
+    (has with_value "`https://x.dev`" && has with_value "`dev`");
+  check "env hover without a known value names the variable only"
+    (let md = hover_md ~env_values:[] 23 in
+     has md "BASE_URL" && not (has md "value:"));
+  check "secret env hover ignores any value it is handed"
+    (let md =
+       hover_md ~env_name:"dev" ~env_values:[ ("API_TOKEN", "leak") ] 36
+     in
+     has md "secret" && not (has md "leak"));
+  check "env value preview keeps one line"
+    (Httui_lang.Analyze.env_value_preview "a\nb" = "a …");
+  check "env value preview cuts long values on a UTF-8 boundary"
+    (let v = String.make 79 'x' ^ "\xc3\xb1tail" in
+     Httui_lang.Analyze.env_value_preview v
+     = String.make 79 'x' ^ "\xe2\x80\xa6");
+
   (* --- semantic tokens --- *)
   let toks = Httui_lang.Semantic_tokens.of_blocks blocks in
   (* per block: fence lang + [alias=] info + alias declaration + method;

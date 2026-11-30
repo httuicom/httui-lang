@@ -969,6 +969,57 @@ let () =
     | Some (`String v) -> contains v "shell"
     | _ -> false);
 
+  (* --- env hover: the active env's name and a [vars] value; secrets and
+     inactive envs never show a value --- *)
+  let env_uri =
+    String.sub vault_uri 0 (String.length vault_uri - String.length "t.md")
+    ^ "env.md"
+  in
+  send_to c3
+    (notif "textDocument/didOpen"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc
+                  [
+                    ("uri", `String env_uri);
+                    ("languageId", `String "markdown");
+                    ("version", `Int 1);
+                    ( "text",
+                      `String
+                        "```http alias=e\n\
+                         GET {{BASE_URL}}/{{LOCAL_URL}}?t={{API_TOKEN}}\n\
+                         ```\n" );
+                  ] );
+            ]));
+  let env_hover id character =
+    send_to c3
+      (req id "textDocument/hover"
+         ~params:
+           (`Assoc
+              [
+                ("textDocument", `Assoc [ ("uri", `String env_uri) ]);
+                ( "position",
+                  `Assoc [ ("line", `Int 1); ("character", `Int character) ] );
+              ]));
+    match
+      Option.bind
+        (Option.bind (member "result" (recv_result c3 id)) (member "contents"))
+        (member "value")
+    with
+    | Some (`String v) -> v
+    | _ -> ""
+  in
+  let base = env_hover 86 7 in
+  check "env hover shows the var's value and its env"
+    (contains base "`https://api.example.com`" && contains base "`dev`");
+  check "env hover takes a value from the .local.toml override"
+    (contains (env_hover 87 20) "`http://localhost`");
+  let secret = env_hover 88 36 in
+  check "env hover never shows a secret's value"
+    (contains secret "secret" && not (contains secret "keychain"));
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

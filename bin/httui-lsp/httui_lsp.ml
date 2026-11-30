@@ -250,11 +250,12 @@ let on_hover (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
+      let file_path = T.DocumentUri.to_path p.textDocument.uri in
+      let env_name, env_values = Env_store.vars_for ~file_path in
       match
         Httui_lang.Analyze.hover_at
-          ~env_keys:
-            (Env_store.keys_for
-               ~file_path:(T.DocumentUri.to_path p.textDocument.uri))
+          ~env_keys:(Env_store.keys_for ~file_path)
+          ?env_name ~env_values
           ~shapes:(shapes_for_uri p.textDocument.uri)
           ~values:(values_for_uri p.textDocument.uri)
           blocks ~offset
