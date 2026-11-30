@@ -330,7 +330,12 @@ let on_completion (r : Jsonrpc.Request.t) =
                     ()
                 else
                   T.CompletionItem.create ~label:it.label
-                    ~kind:T.CompletionItemKind.Variable ~detail:"block alias" ())
+                    ~kind:T.CompletionItemKind.Variable
+                    ~detail:
+                      (match it.block_lang with
+                      | Some lang -> "block alias · " ^ lang
+                      | None -> "block alias")
+                    ())
       in
       (* Outside a `{{ref}}`, a db block offers schema-aware SQL completion. *)
       let items =

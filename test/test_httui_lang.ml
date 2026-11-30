@@ -41,6 +41,10 @@ let () =
     (Httui_lang.Block.is_executable { b1 with lang = "db-postgres" });
   check "non-executable json"
     (not (Httui_lang.Block.is_executable { b1 with lang = "json" }));
+  check "executable detection bare db"
+    (Httui_lang.Block.is_executable { b1 with lang = "db" });
+  check "executable detection shell"
+    (Httui_lang.Block.is_executable { b1 with lang = "shell" });
   let first_block d = List.hd (Httui_lang.Fence_scanner.scan d) in
   let conn d = Httui_lang.Block.connection_id (first_block d) in
   check "info pairs are parsed in order"
@@ -51,6 +55,8 @@ let () =
   check "connection= names the connection"
     (conn "```db-postgres alias=q connection=prod\nSELECT 1\n```\n"
     = Some "prod");
+  check "a bare db block names its connection the same way"
+    (conn "```db connection=dev\nSELECT 1\n```\n" = Some "dev");
   check "a dialect suffix is not a connection"
     (conn "```db-postgres alias=q\nSELECT 1\n```\n" = None);
   check "a legacy non-dialect suffix is still a connection"
@@ -972,7 +978,8 @@ let () =
           (fun (d : Httui_lang.Analyze.diagnostic) ->
             has_sub d.message "Type mismatch")
           (tc_diags "integer")));
-  (* the schema is looked up by the block's connection= *)
+  (* the schema is looked up by the block's connection=, for a dialect fence
+     and for a bare db fence alike *)
   let tc_connection fence =
     let asked = ref [] in
     let doc =
@@ -995,7 +1002,248 @@ let () =
   in
   check "type check reads the schema of connection="
     (tc_connection "db-postgres connection=prod" = ([ "prod" ], true));
+  check "type check runs in a bare db block"
+    (tc_connection "db connection=dev" = ([ "dev" ], true));
   check "a db block without a connection has no schema to check against"
     (tc_connection "db-postgres" = ([], false));
+
+  (* --- bare db and shell blocks --- *)
+  let find_at doc needle =
+    let n = String.length needle in
+    let rec go i =
+      if i + n > String.length doc then failwith ("not found: " ^ needle)
+      else if String.sub doc i n = needle then i
+      else go (i + 1)
+    in
+    go 0
+  in
+  let text_of doc (d : Httui_lang.Analyze.diagnostic) =
+    String.sub doc d.start_ (d.stop_ - d.start_)
+  in
+  let bare_doc =
+    "```db alias=q connection=dev\n\
+     SELECT id FROM users\n\
+     ```\n\n\
+     ```http alias=a\n\
+     GET /x/{{q.response.rows}}?n={{\n\
+     ```\n"
+  in
+  let bare_blocks = Httui_lang.Fence_scanner.scan bare_doc in
+  check "a ref to a bare db alias is in scope"
+    (Httui_lang.Analyze.diagnostics bare_blocks = []);
+  check "a bare db alias is offered with its fence lang"
+    (Httui_lang.Analyze.completion_at bare_doc bare_blocks
+       ~offset:(find_at bare_doc "?n={{" + 5)
+    |> List.exists (fun (i : Httui_lang.Analyze.completion_item) ->
+        i.label = "q" && i.block_lang = Some "db"));
+  check "a bare db block is highlighted as SQL"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Sql_keyword
+         && String.sub bare_doc t.t_start (t.t_stop - t.t_start) = "SELECT")
+       (Httui_lang.Semantic_tokens.of_blocks bare_blocks));
+  check "db results keep the first-row view in a bare db block"
+    (Httui_lang.Analyze.diagnostics
+       ~shapes:
+         [
+           ( "q",
+             S.Object_
+               [
+                 ( "results",
+                   S.Array_
+                     (Some
+                        (S.Object_
+                           [
+                             ( "rows",
+                               S.Array_
+                                 (Some (S.Object_ [ ("id", S.Scalar "number") ]))
+                             );
+                           ])) );
+               ] );
+         ]
+       (Httui_lang.Fence_scanner.scan
+          "```db alias=q\n\
+           SELECT 1\n\
+           ```\n\n\
+           ```http alias=a\n\
+           GET /{{q.response.id}}\n\
+           ```\n")
+    = []);
+
+  let shell_doc =
+    "```shell alias=hi cwd=.\n\
+     echo {{TOKEN}} {{ghost.id}} {{a.b}}\n\
+     ```\n\n\
+     ```http alias=req\n\
+     GET \
+     https://x.dev/{{hi.stdout}}?c={{hi.exit_code}}&p={{$prev.stdout}}&r={{hi.response.stderr}}\n\
+     ```\n"
+  in
+  let shell_blocks = Httui_lang.Fence_scanner.scan shell_doc in
+  let shell_shapes = [ ("hi", S.shell_result) ] in
+  check "refs inside a shell command are analyzed"
+    (match Httui_lang.Analyze.diagnostics shell_blocks with
+    | [ d1; d2 ] ->
+        text_of shell_doc d1 = "ghost"
+        && text_of shell_doc d2 = "a"
+        && d1.severity = Httui_lang.Analyze.Error
+    | _ -> false);
+  check "direct shell refs type-check against the recorded shape"
+    (List.length
+       (Httui_lang.Analyze.diagnostics ~shapes:shell_shapes shell_blocks)
+    = 2);
+  let shell_typo_doc =
+    "```shell alias=hi\nls\n```\n\n```http alias=r\nGET /{{hi.stdot}}\n```\n"
+  in
+  check "a shell field typo warns with a suggestion"
+    (match
+       Httui_lang.Analyze.diagnostics ~shapes:shell_shapes
+         (Httui_lang.Fence_scanner.scan shell_typo_doc)
+     with
+    | [ d ] ->
+        d.severity = Httui_lang.Analyze.Warning
+        && text_of shell_typo_doc d = "stdot"
+        && has_sub d.message "did you mean 'stdout'?"
+    | _ -> false);
+  check "a shell alias without a recorded shape stays untyped"
+    (Httui_lang.Analyze.diagnostics
+       (Httui_lang.Fence_scanner.scan
+          "```shell alias=hi\n\
+           ls\n\
+           ```\n\n\
+           ```http alias=r\n\
+           GET /{{hi.whatever.deep}}\n\
+           ```\n")
+    = []);
+  let shell_compl_doc =
+    "```shell alias=hi\nls\n```\n\n```http alias=r\nGET /{{hi.\n```\n"
+  in
+  let shell_compl_blocks = Httui_lang.Fence_scanner.scan shell_compl_doc in
+  let shell_dot = find_at shell_compl_doc "{{hi." + 5 in
+  let field_labels items =
+    List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label) items
+  in
+  check "shell path completion offers the result fields before any run"
+    (let ls =
+       field_labels
+         (Httui_lang.Analyze.completion_at shell_compl_doc shell_compl_blocks
+            ~offset:shell_dot)
+     in
+     List.mem "stdout" ls && List.mem "exit_code" ls
+     && List.mem "duration_ms" ls);
+  check "shell path completion prefers the recorded shape"
+    (field_labels
+       (Httui_lang.Analyze.completion_at
+          ~shapes:
+            [
+              ( "hi",
+                S.Object_
+                  [
+                    ("stdout", S.Scalar "string"); ("custom", S.Scalar "number");
+                  ] );
+            ]
+          shell_compl_doc shell_compl_blocks ~offset:shell_dot)
+    = [ "stdout"; "custom" ]);
+  let shell_ref_doc =
+    "```http alias=req\nGET /u\n```\n\n```shell alias=hi\necho {{\n```\n"
+  in
+  check "ref completion works inside a shell command"
+    (field_labels
+       (Httui_lang.Analyze.completion_at
+          ~env_keys:[ ("TOKEN", false) ]
+          shell_ref_doc
+          (Httui_lang.Fence_scanner.scan shell_ref_doc)
+          ~offset:(find_at shell_ref_doc "echo {{" + 7))
+    = [ "req"; "TOKEN" ]);
+  check "hover on an env var inside a shell command"
+    (match
+       Httui_lang.Analyze.hover_at
+         ~env_keys:[ ("TOKEN", true) ]
+         shell_blocks
+         ~offset:(find_at shell_doc "TOKEN")
+     with
+    | Some h -> has_sub h.markdown "environment variable"
+    | None -> false);
+  check "hover on a typed shell ref shows the field type and last value"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes:shell_shapes
+         ~values:
+           [ ("hi", (V.Object_ [ ("stdout", V.String "ok") ], "success")) ]
+         shell_blocks
+         ~offset:(find_at shell_doc "stdout}}")
+     with
+    | Some h ->
+        has_sub h.markdown "`string`"
+        && has_sub h.markdown "last value: `\"ok\"`"
+    | None -> false);
+  check "$prev points at a shell block above"
+    (match
+       Httui_lang.Analyze.hover_at shell_blocks
+         ~offset:(find_at shell_doc "$prev" + 1)
+     with
+    | Some h -> has_sub h.markdown "previous block" && has_sub h.markdown "'hi'"
+    | None -> false);
+  check "a value preview reads through the optional response segment"
+    (V.resolve_direct
+       ~response:(V.Object_ [ ("stderr", V.String "warn") ])
+       [ "response"; "stderr" ]
+    = Some (V.String "warn"));
+  let shell_toks = Httui_lang.Semantic_tokens.of_blocks shell_blocks in
+  let shell_tok kind text =
+    List.exists
+      (fun (t : Httui_lang.Semantic_tokens.t) ->
+        t.kind = kind
+        && String.sub shell_doc t.t_start (t.t_stop - t.t_start) = text)
+      shell_toks
+  in
+  check "shell fence lang, info and alias declaration are tokens"
+    (shell_tok Httui_lang.Semantic_tokens.Fence_lang "shell"
+    && shell_tok Httui_lang.Semantic_tokens.Fence_info "cwd=."
+    && shell_tok Httui_lang.Semantic_tokens.Alias "hi");
+  check "refs inside a shell command are tokens"
+    (shell_tok Httui_lang.Semantic_tokens.Env_var "TOKEN"
+    && List.exists
+         (fun (t : Httui_lang.Semantic_tokens.t) ->
+           t.unresolved
+           && String.sub shell_doc t.t_start (t.t_stop - t.t_start) = "ghost")
+         shell_toks);
+  check "a shell command carries no SQL or HTTP tokens"
+    (let shell_body_end = find_at shell_doc "```\n\n```http" in
+     List.for_all
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.t_start >= shell_body_end
+         ||
+         match t.kind with
+         | Httui_lang.Semantic_tokens.Sql_keyword | Sql_identifier | Sql_string
+         | Sql_number | Sql_comment | Http_method | Http_header_name
+         | Http_header_value ->
+             false
+         | _ -> true)
+       shell_toks);
+
+  (* only executable blocks declare aliases or carry analyzable refs *)
+  let prose_doc =
+    "```json alias=x\n\
+     {\"v\": \"{{\"}\n\
+     ```\n\n\
+     ```http alias=a\n\
+     GET /{{x.id}}\n\
+     ```\n"
+  in
+  let prose_blocks = Httui_lang.Fence_scanner.scan prose_doc in
+  check "an alias on a non-executable fence is not in scope"
+    (match Httui_lang.Analyze.diagnostics prose_blocks with
+    | [ d ] -> has_sub d.message "Unknown block alias 'x'"
+    | _ -> false);
+  check "no ref completion inside a non-executable fence"
+    (Httui_lang.Analyze.completion_at prose_doc prose_blocks
+       ~offset:(find_at prose_doc "\"{{" + 3)
+    = []);
+  check "no alias definition on a non-executable fence"
+    ( Httui_lang.Analyze.symbol_at prose_blocks
+        ~offset:(find_at prose_doc "x.id")
+    |> function
+      | Some s -> s.decl_range = None
+      | None -> true );
 
   if !failures > 0 then exit 1

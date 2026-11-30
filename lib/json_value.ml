@@ -60,6 +60,17 @@ let resolve_ref ~response ~status ~db segments =
 
 let resolve_prev ~response ~db segments = nav response ~db_view:db 0 segments
 
+(* direct navigation (shell results): a leading [response] segment is
+   skipped unless the result itself has such a field *)
+let resolve_direct ~response segments =
+  match (segments, response) with
+  | "response" :: rest, Object_ fields
+    when not (List.mem_assoc "response" fields) ->
+      nav response ~db_view:false 0 rest
+  | "response" :: rest, (Null | Bool _ | Number _ | String _ | Array_ _) ->
+      nav response ~db_view:false 0 rest
+  | _ -> nav response ~db_view:false 0 segments
+
 (* compact single-line rendering, truncated for hover use *)
 let preview ?(max_len = 120) value =
   let buf = Buffer.create 64 in

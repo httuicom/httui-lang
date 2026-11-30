@@ -25,11 +25,16 @@ let starts_with ~prefix s =
   String.length s >= String.length prefix
   && String.sub s 0 (String.length prefix) = prefix
 
-(** the db family: [db-<dialect>] fences *)
-let is_db_lang lang = starts_with ~prefix:"db-" lang
+(** the db family: a bare [db] fence (generic dialect) or [db-<dialect>] *)
+let is_db_lang lang = lang = "db" || starts_with ~prefix:"db-" lang
 
+let is_shell_lang lang = lang = "shell"
 let is_db t = is_db_lang t.lang
-let is_executable t = t.lang = "http" || is_db_lang t.lang
+let is_shell t = is_shell_lang t.lang
+
+let is_executable t =
+  t.lang = "http" || is_db_lang t.lang || is_shell_lang t.lang
+
 let info_value t key = List.assoc_opt key t.info
 let known_dialect_suffixes = [ "postgres"; "mysql"; "sqlite" ]
 

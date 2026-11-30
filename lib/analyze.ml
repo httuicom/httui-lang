@@ -20,13 +20,16 @@ type diagnostic = {
 
 type hover = { h_start : int; h_stop : int; markdown : string }
 
-(** aliases declared by blocks strictly before index [i] *)
+(** aliases declared by executable blocks strictly before index [i] — the
+    runtime only collects executable blocks, so an alias on any other fence
+    cannot be referenced *)
 let aliases_above blocks ~index =
   List.filteri (fun j _ -> j < index) blocks
   |> List.filter_map (fun (b : Block.t) ->
-      match b.alias with Some a -> Some (a, b) | None -> None)
+      match b.alias with
+      | Some a when Block.is_executable b -> Some (a, b)
+      | _ -> None)
 
-let is_db_lang lang = String.length lang > 3 && String.sub lang 0 3 = "db-"
 let prev_name = "$prev"
 
 (* mirror of the runtime [$prev]: the closest block above that the
@@ -39,12 +42,11 @@ let prev_decl blocks ~index =
   | [] -> None
   | b :: _ -> Some b
 
-(* (shape, declared-by-a-db-block) for [name], when both the declaration
-   and an inferred shape exist *)
-let shape_for ~shapes ~scope name =
-  match (List.assoc_opt name shapes, List.assoc_opt name scope) with
-  | Some shape, Some (decl : Block.t) -> Some (shape, is_db_lang decl.lang)
-  | _ -> None
+(* the declaring block of a ref head: the previous executable block for
+   [$prev], the aliased block in scope otherwise *)
+let decl_of ~blocks ~index ~scope name =
+  if name = prev_name then prev_decl blocks ~index
+  else List.assoc_opt name scope
 
 type typed_ctx = {
   resolve : string list -> Shape.resolution;
@@ -54,43 +56,53 @@ type typed_ctx = {
           ([values] maps alias -> (response, status)) *)
 }
 
-(* typed resolvers for a ref head: named refs navigate the envelope,
-   [$prev] navigates the previous block's response directly *)
-let typed_ctx ~shapes ~values ~blocks ~index ~scope name =
-  if name = prev_name then
-    match prev_decl blocks ~index with
-    | Some (decl : Block.t) -> (
-        match Option.bind decl.alias (fun a -> List.assoc_opt a shapes) with
-        | Some shape ->
-            let db = is_db_lang decl.lang in
-            let value segs =
-              Option.bind
-                (Option.bind decl.alias (fun a -> List.assoc_opt a values))
-                (fun (response, _status) ->
-                  Json_value.resolve_prev ~response ~db segs)
-            in
-            Some
-              {
-                resolve = Shape.resolve_prev ~response:shape ~db;
-                fields = Shape.fields_at_prev ~response:shape ~db;
-                value;
-              }
-        | None -> None)
-    | None -> None
+(* Resolvers for a ref head against [shape]. Shell results are navigated
+   directly ([{{hi.stdout}}]); named http/db refs navigate the
+   {response, status} envelope; [$prev] roots at the previous response. *)
+let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
+  let db = Block.is_db decl in
+  if Block.is_shell decl then
+    {
+      resolve = Shape.resolve_direct ~response:shape;
+      fields = Shape.fields_at_direct ~response:shape;
+      value =
+        (fun segs ->
+          Option.bind value_src (fun (response, _status) ->
+              Json_value.resolve_direct ~response segs));
+    }
+  else if is_prev then
+    {
+      resolve = Shape.resolve_prev ~response:shape ~db;
+      fields = Shape.fields_at_prev ~response:shape ~db;
+      value =
+        (fun segs ->
+          Option.bind value_src (fun (response, _status) ->
+              Json_value.resolve_prev ~response ~db segs));
+    }
   else
-    match shape_for ~shapes ~scope name with
-    | Some (shape, db) ->
-        let value segs =
-          Option.bind (List.assoc_opt name values) (fun (response, status) ->
-              Json_value.resolve_ref ~response ~status ~db segs)
-        in
-        Some
-          {
-            resolve = Shape.resolve_ref ~response:shape ~db;
-            fields = Shape.fields_at ~response:shape ~db;
-            value;
-          }
-    | None -> None
+    {
+      resolve = Shape.resolve_ref ~response:shape ~db;
+      fields = Shape.fields_at ~response:shape ~db;
+      value =
+        (fun segs ->
+          Option.bind value_src (fun (response, status) ->
+              Json_value.resolve_ref ~response ~status ~db segs));
+    }
+
+(* typed resolvers for a ref head, when its declaration has an inferred
+   shape; [None] keeps the ref untyped (no field-level findings) *)
+let typed_ctx ~shapes ~values ~blocks ~index ~scope name =
+  match decl_of ~blocks ~index ~scope name with
+  | None -> None
+  | Some (decl : Block.t) ->
+      let key = if name = prev_name then decl.alias else Some name in
+      Option.bind
+        (Option.bind key (fun a -> List.assoc_opt a shapes))
+        (fun shape ->
+          Some
+            (ctx_of_shape ~decl ~is_prev:(name = prev_name)
+               ~value_src:(Option.bind key (fun a -> List.assoc_opt a values))
+               shape))
 
 (* path segment texts paired with their doc-absolute ranges *)
 let segments_of (b : Block.t) (r : Refs.occurrence) =
@@ -294,6 +306,12 @@ let block_index_at blocks ~offset =
   in
   go 0 blocks
 
+(* refs only resolve inside executable blocks; any other fence is prose *)
+let executable_block_at blocks ~offset =
+  match block_index_at blocks ~offset with
+  | Some (_, b) as found when Block.is_executable b -> found
+  | _ -> None
+
 (* --- alias navigation (definition / references / rename) ---------------- *)
 
 type alias_symbol = {
@@ -316,8 +334,8 @@ let decl_index_for blocks ~index name =
     else
       let (b : Block.t) = arr.(j) in
       let matches =
-        if name = prev_name then Block.is_executable b && b.alias <> None
-        else b.alias = Some name
+        Block.is_executable b
+        && if name = prev_name then b.alias <> None else b.alias = Some name
       in
       if matches then Some j else back (j - 1)
   in
@@ -337,7 +355,9 @@ let symbol_at blocks ~offset =
       else
         let (b : Block.t) = arr.(i) in
         match (b.alias, b.alias_offset) with
-        | Some a, Some ao when offset >= ao && offset <= ao + String.length a ->
+        | Some a, Some ao
+          when Block.is_executable b && offset >= ao
+               && offset <= ao + String.length a ->
             Some (i, a)
         | _ -> find (i + 1)
     in
@@ -347,7 +367,7 @@ let symbol_at blocks ~offset =
     match on_decl with
     | Some (i, a) -> Some (i, a)
     | None -> (
-        match block_index_at blocks ~offset with
+        match executable_block_at blocks ~offset with
         | None -> None
         | Some (i, b) ->
             Refs.of_block b
@@ -443,7 +463,7 @@ let segment_hover ~resolve ~value_of (r : Refs.occurrence) segs ~offset =
 (* [env_keys] comes from the caller (the IO shell reads names +
    [is_secret] from storage; values never reach this layer). *)
 let hover_at ?(env_keys = []) ?(shapes = []) ?(values = []) blocks ~offset =
-  match block_index_at blocks ~offset with
+  match executable_block_at blocks ~offset with
   | None -> None
   | Some (i, b) ->
       Refs.of_block b
@@ -530,6 +550,8 @@ type completion_item = {
   secret : bool;
   field_type : string option;
       (** [Some type] when the item is a field of an inferred shape *)
+  block_lang : string option;
+      (** fence lang of the declaring block, for block alias items *)
 }
 
 (* "req1.response.bo" -> alias + complete segments (the partial last
@@ -572,12 +594,23 @@ let ref_open_at doc ~offset =
   if offset <= 0 || String.length doc = 0 then None
   else back (min (offset - 1) (String.length doc - 1))
 
+(* Path completion for a shell alias that has not recorded a shape yet: a
+   shell result always carries the same fields. Completion only — the ref
+   stays untyped for diagnostics and hover. *)
+let shell_fallback_ctx ~blocks ~index ~scope name =
+  match decl_of ~blocks ~index ~scope name with
+  | Some (decl : Block.t) when Block.is_shell decl ->
+      Some
+        (ctx_of_shape ~decl ~is_prev:(name = prev_name) ~value_src:None
+           Shape.shell_result)
+  | _ -> None
+
 (* completion inside an open [{{] before the cursor (no closing [}}]
    between). Without a dot it offers the aliases in scope plus the
    environment variable names supplied by the caller; after a dot it
    offers the fields of the alias's inferred shape. *)
 let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
-  match block_index_at blocks ~offset with
+  match executable_block_at blocks ~offset with
   | None -> []
   | Some (i, _) -> (
       match ref_open_at doc ~offset with
@@ -588,7 +621,11 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
           match parse_path_prefix typed with
           | Some (alias, segments) -> (
               match
-                typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope alias
+                match
+                  typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope alias
+                with
+                | Some ctx -> Some ctx
+                | None -> shell_fallback_ctx ~blocks ~index:i ~scope alias
               with
               | None -> []
               | Some ctx -> (
@@ -602,19 +639,27 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
                             is_env = false;
                             secret = false;
                             field_type = Some (Shape.type_name s);
+                            block_lang = None;
                           })
                         fields))
           | None ->
               List.map
-                (fun (a, _) ->
+                (fun (a, (decl : Block.t)) ->
                   {
                     label = a;
                     is_env = false;
                     secret = false;
                     field_type = None;
+                    block_lang = Some decl.lang;
                   })
                 scope
               @ List.map
                   (fun (k, secret) ->
-                    { label = k; is_env = true; secret; field_type = None })
+                    {
+                      label = k;
+                      is_env = true;
+                      secret;
+                      field_type = None;
+                      block_lang = None;
+                    })
                   env_keys))

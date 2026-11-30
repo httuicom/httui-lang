@@ -109,6 +109,36 @@ let resolve_ref ~response ~db segments =
 let resolve_prev ~response ~db segments =
   walk response ~db:false ~db_view:db 0 segments
 
+(* Blocks whose refs navigate their result directly ([{{hi.stdout}}] on a
+   shell block): no envelope, and a leading [response] segment is skipped
+   the way the runtime does, unless the result itself has such a field.
+   Indices in the resolution stay relative to the full segment list. *)
+let resolve_direct ~response segments =
+  let has_response_field =
+    match response with
+    | Object_ fields -> List.mem_assoc "response" fields
+    | _ -> false
+  in
+  match segments with
+  | "response" :: rest when not has_response_field ->
+      walk response ~db:false ~db_view:false 1 rest
+  | _ -> walk response ~db:false ~db_view:false 0 segments
+
+(* The fixed result of a shell block run, used for path completion before
+   the block has a recorded shape. *)
+let shell_result =
+  Object_
+    [
+      ("stdout", Scalar "string");
+      ("stderr", Scalar "string");
+      ("exit_code", Scalar "number");
+      ("duration_ms", Scalar "number");
+      ("raw", Scalar "string");
+      ("truncated", Scalar "boolean");
+      ("timed_out", Scalar "boolean");
+      ("format", Scalar "string");
+    ]
+
 let fields_of_resolution = function
   | Found shape -> (
       let rec element = function Array_ (Some el) -> element el | s -> s in
@@ -123,6 +153,9 @@ let fields_at ~response ~db segments =
 
 let fields_at_prev ~response ~db segments =
   fields_of_resolution (resolve_prev ~response ~db segments)
+
+let fields_at_direct ~response segments =
+  fields_of_resolution (resolve_direct ~response segments)
 
 let edit_distance a b =
   let la = String.length a and lb = String.length b in

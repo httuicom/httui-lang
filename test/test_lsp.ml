@@ -845,9 +845,9 @@ let () =
   check "request after a cancel still succeeds"
     (member "result" after_cancel <> None);
 
-  (* --- SQL completion keyed by connection= --- the schema cache mirrors
-     the app's table; the fence names the connection in a different case
-     than the cache row, as a hand-typed fence may *)
+  (* --- db blocks keyed by connection=, bare db and shell blocks --- the
+     schema cache mirrors the app's table; the fence names the connection in
+     a different case than the cache row, as a hand-typed fence may *)
   db_exec
     "CREATE TABLE schema_cache (id INTEGER PRIMARY KEY AUTOINCREMENT, \
      connection_id TEXT NOT NULL, table_name TEXT NOT NULL, column_name TEXT \
@@ -859,10 +859,16 @@ let () =
      'integer'), ('prod', 'public', 'users', 'email', 'text'), ('prod', \
      'public', 'orders', 'total', 'numeric'), ('other', 'public', 'ghosts', \
      'boo', 'text')";
-  let sql_doc =
+  let blocks_doc =
     "# sql\n\n\
      ```db-postgres alias=q connection=PROD\n\
      SELECT * FROM users u WHERE u.\n\
+     ```\n\n\
+     ```shell alias=hi\n\
+     echo {{q.response.rows}} {{nope.x}} {{\n\
+     ```\n\n\
+     ```db alias=b\n\
+     SELECT {{hi.stdout}} FROM {{\n\
      ```\n"
   in
   send_to c3
@@ -872,9 +878,26 @@ let () =
             [
               ( "textDocument",
                 `Assoc [ ("uri", `String vault_uri); ("version", `Int 4) ] );
-              ("contentChanges", `List [ `Assoc [ ("text", `String sql_doc) ] ]);
+              ( "contentChanges",
+                `List [ `Assoc [ ("text", `String blocks_doc) ] ] );
             ]));
-  let _ = recv_from c3 in
+  let bdiag = recv_from c3 in
+  let bdiags =
+    match Option.bind (member "params" bdiag) (member "diagnostics") with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  check "shell and bare db refs: only the unknown alias in the shell is flagged"
+    (match bdiags with
+    | [ d ] -> (
+        (match member "message" d with
+          | Some (`String m) -> contains m "nope"
+          | _ -> false)
+        &&
+        match Option.bind (member "range" d) (member "start") with
+        | Some s -> member "line" s = Some (`Int 7)
+        | None -> false)
+    | _ -> false);
   let complete_at rid line character =
     send_to c3
       (req rid "textDocument/completion"
@@ -910,6 +933,41 @@ let () =
     (List.exists
        (fun i -> label_of i = "DATE_TRUNC" && member "kind" i = Some (`Int 3))
        table_slot);
+  let in_shell = complete_at 82 7 38 in
+  check "ref completion inside a shell command offers the db alias above"
+    (List.exists
+       (fun i ->
+         label_of i = "q"
+         && member "detail" i
+            = Some (`String "block alias \xc2\xb7 db-postgres"))
+       in_shell);
+  let in_bare_db = complete_at 83 11 28 in
+  check "a ref inside a bare db block offers aliases, not SQL"
+    (List.exists (fun i -> label_of i = "hi") in_bare_db
+    && not (List.exists (fun i -> label_of i = "SELECT") in_bare_db));
+  check "a shell alias completes its result fields before any recorded run"
+    (List.exists
+       (fun i ->
+         label_of i = "stdout"
+         && member "kind" i = Some (`Int 5)
+         && member "detail" i = Some (`String "string"))
+       (complete_at 84 11 12));
+  send_to c3
+    (req 85 "textDocument/hover"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", vault_doc);
+              ("position", `Assoc [ ("line", `Int 11); ("character", `Int 10) ]);
+            ]));
+  check "hover on a shell alias inside a bare db block names its fence"
+    (match
+       Option.bind
+         (Option.bind (member "result" (recv_result c3 85)) (member "contents"))
+         (member "value")
+     with
+    | Some (`String v) -> contains v "shell"
+    | _ -> false);
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
