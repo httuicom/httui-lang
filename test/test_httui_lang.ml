@@ -41,6 +41,22 @@ let () =
     (Httui_lang.Block.is_executable { b1 with lang = "db-postgres" });
   check "non-executable json"
     (not (Httui_lang.Block.is_executable { b1 with lang = "json" }));
+  let first_block d = List.hd (Httui_lang.Fence_scanner.scan d) in
+  let conn d = Httui_lang.Block.connection_id (first_block d) in
+  check "info pairs are parsed in order"
+    ((first_block
+        "```db-postgres alias=q connection=prod limit=5\nSELECT 1\n```\n")
+       .info
+    = [ ("alias", "q"); ("connection", "prod"); ("limit", "5") ]);
+  check "connection= names the connection"
+    (conn "```db-postgres alias=q connection=prod\nSELECT 1\n```\n"
+    = Some "prod");
+  check "a dialect suffix is not a connection"
+    (conn "```db-postgres alias=q\nSELECT 1\n```\n" = None);
+  check "a legacy non-dialect suffix is still a connection"
+    (conn "```db-abc123\nSELECT 1\n```\n" = Some "abc123");
+  check "only db blocks have a connection"
+    (conn "```http connection=x\nGET /\n```\n" = None);
 
   (* unclosed fence extends to EOF *)
   let unclosed = "```http alias=a\nGET /x\n" in
@@ -768,51 +784,153 @@ let () =
        sql_ref_toks);
 
   (* --- schema-aware SQL completion --- *)
+  let module C = Httui_lang.Sql_completion in
+  let col name ty = Httui_lang.Sql.{ name; data_type = Some ty } in
   let sql_tables =
     Httui_lang.Sql.
       [
         {
-          schema = None;
+          schema = Some "public";
           name = "users";
-          columns =
-            [
-              { name = "id"; data_type = Some "integer" };
-              { name = "email"; data_type = Some "text" };
-            ];
+          columns = [ col "id" "integer"; col "email" "text" ];
         };
         {
-          schema = None;
+          schema = Some "public";
           name = "orders";
-          columns = [ { name = "total"; data_type = Some "numeric" } ];
+          columns = [ col "total" "numeric"; col "user_id" "integer" ];
+        };
+        {
+          schema = Some "audit";
+          name = "events";
+          columns = [ col "kind" "text" ];
         };
       ]
   in
-  let complete text =
-    Httui_lang.Sql.complete ~tables:sql_tables ~text
-      ~offset:(String.length text)
+  let complete ?(dialect = Httui_lang.Sql.Generic) text =
+    C.complete ~dialect ~tables:sql_tables ~text ~offset:(String.length text) ()
   in
-  let labels cs =
-    List.map (fun (c : Httui_lang.Sql.completion) -> c.label) cs
+  (* [|] marks the cursor *)
+  let complete_at ?(dialect = Httui_lang.Sql.Generic) marked =
+    let i = String.index marked '|' in
+    let text =
+      String.sub marked 0 i
+      ^ String.sub marked (i + 1) (String.length marked - i - 1)
+    in
+    C.complete ~dialect ~tables:sql_tables ~text ~offset:i ()
+  in
+  let labels_of kind items =
+    List.filter_map
+      (fun (c : C.item) -> if c.kind = kind then Some c.label else None)
+      items
     |> List.sort compare
   in
-  check "completion after FROM offers table names"
-    (labels (complete "SELECT * FROM ") = [ "orders"; "users" ]);
-  check "completion after FROM filters by prefix"
-    (labels (complete "SELECT * FROM us") = [ "users" ]);
-  check "completion after WHERE offers columns"
-    (let cs = labels (complete "SELECT * FROM users WHERE ") in
-     List.mem "email" cs && List.mem "id" cs && List.mem "total" cs);
-  check "completion after table-dot offers that table's columns"
-    (labels (complete "SELECT users.") = [ "email"; "id" ]);
-  check "column completion detail carries the type"
+  let tables_of = labels_of C.Table and columns_of = labels_of C.Column in
+  let has_label l items = List.exists (fun (c : C.item) -> c.label = l) items in
+  check "dialect from fence lang"
+    (Httui_lang.Sql.dialect_of_lang "db" = Httui_lang.Sql.Generic
+    && Httui_lang.Sql.dialect_of_lang "db-postgres" = Httui_lang.Sql.Postgres
+    && Httui_lang.Sql.dialect_of_lang "db-mysql" = Httui_lang.Sql.Mysql
+    && Httui_lang.Sql.dialect_of_lang "db-sqlite" = Httui_lang.Sql.Sqlite);
+  check "completion after FROM offers every table"
+    (tables_of (complete "SELECT * FROM ") = [ "events"; "orders"; "users" ]);
+  check "the partial word is left for the client to filter"
+    (tables_of (complete "SELECT * FROM us") = [ "events"; "orders"; "users" ]);
+  check "a table slot also offers keywords and the schemas"
+    (let cs = complete "SELECT * FROM " in
+     has_label "SELECT" cs && labels_of C.Schema cs = [ "audit"; "public" ]);
+  check "a single schema is not offered as a qualifier"
+    (labels_of C.Schema
+       (C.complete
+          ~tables:[ List.hd sql_tables ]
+          ~text:"SELECT * FROM " ~offset:14 ())
+    = []);
+  check "after WHERE only the columns of tables in scope are offered"
+    (columns_of (complete "SELECT * FROM users WHERE ") = [ "email"; "id" ]);
+  check "with no table in scope every column is offered"
+    (let cs = columns_of (complete "SELECT ") in
+     List.mem "total" cs && List.mem "kind" cs && List.mem "email" cs);
+  check "table-dot offers that table's columns and no keywords"
+    (let cs = complete "SELECT users." in
+     columns_of cs = [ "email"; "id" ] && labels_of C.Keyword cs = []);
+  check "alias-dot resolves FROM users u"
+    (columns_of (complete "SELECT * FROM users u WHERE u.") = [ "email"; "id" ]);
+  check "AS and JOIN aliases resolve, even when declared after the cursor"
+    (columns_of
+       (complete_at
+          "SELECT o.| FROM users AS u JOIN orders o ON o.user_id = u.id")
+    = [ "total"; "user_id" ]);
+  check "an unknown qualifier offers nothing"
+    (complete "SELECT * FROM users WHERE x." = []);
+  check "a schema qualifier lists that schema's tables"
+    (tables_of (complete "SELECT * FROM audit.") = [ "events" ]);
+  check "a schema.table qualifier lists its columns"
+    (columns_of (complete "SELECT audit.events.") = [ "kind" ]);
+  check "a comma in a FROM list is a table slot"
+    (tables_of (complete "SELECT * FROM users, ")
+    = [ "events"; "orders"; "users" ]);
+  check "a comma in a select list is a column slot"
+    (let cs = complete_at "SELECT id, | FROM users" in
+     columns_of cs = [ "email"; "id" ] && tables_of cs = []);
+  check "INSERT INTO t ( offers t's columns"
+    (columns_of (complete "INSERT INTO orders (") = [ "total"; "user_id" ]);
+  check "UPDATE t SET offers t's columns"
+    (columns_of (complete "UPDATE users SET ") = [ "email"; "id" ]);
+  check "scope is per statement"
+    (columns_of (complete "SELECT * FROM orders;\nSELECT * FROM users WHERE ")
+    = [ "email"; "id" ]);
+  check "table names match case-insensitively"
+    (columns_of (complete "SELECT * FROM USERS WHERE ") = [ "email"; "id" ]);
+  check "a quoted table name and its alias resolve"
+    (columns_of (complete "SELECT * FROM \"users\" u WHERE u.")
+    = [ "email"; "id" ]);
+  check "nothing inside a string literal"
+    (complete "SELECT * FROM users WHERE email = 'ab" = []);
+  check "nothing inside a line comment" (complete "-- pick from us" = []);
+  check "nothing inside a block comment" (complete "SELECT /* from " = []);
+  check "nothing inside an open ref"
+    (complete "SELECT * FROM users WHERE id = {{req1." = []);
+  check "completion resumes after a closed ref"
+    (columns_of (complete "SELECT * FROM users WHERE id = {{req1.id}} AND ")
+    = [ "email"; "id" ]);
+  check "a doubled quote does not end the literal"
+    (columns_of (complete "SELECT * FROM users WHERE email = 'it''s' AND ")
+    = [ "email"; "id" ]);
+  check "MySQL backslash escapes inside literals"
+    (columns_of
+       (complete ~dialect:Httui_lang.Sql.Mysql
+          "SELECT * FROM users WHERE email = 'it\\'s' AND ")
+    = [ "email"; "id" ]);
+  check "dialect keywords: RETURNING on Postgres only"
+    (has_label "RETURNING" (complete ~dialect:Httui_lang.Sql.Postgres "SELECT ")
+    && not (has_label "RETURNING" (complete "SELECT ")));
+  check "dialect keywords: MySQL and SQLite extras"
+    (has_label "STRAIGHT_JOIN"
+       (complete ~dialect:Httui_lang.Sql.Mysql "SELECT ")
+    && has_label "PRAGMA" (complete ~dialect:Httui_lang.Sql.Sqlite "SELECT "));
+  check "dialect functions: DATE_TRUNC on Postgres, not on SQLite"
+    (has_label "DATE_TRUNC"
+       (complete ~dialect:Httui_lang.Sql.Postgres "SELECT ")
+    && not
+         (has_label "DATE_TRUNC"
+            (complete ~dialect:Httui_lang.Sql.Sqlite "SELECT ")));
+  check "generic SQL still offers the common aggregates"
+    (labels_of C.Function (complete "SELECT ") |> List.mem "COUNT");
+  check "a word that is both keyword and function is listed once"
+    (List.length
+       (List.filter
+          (fun (c : C.item) -> c.label = "CASE")
+          (complete ~dialect:Httui_lang.Sql.Postgres "SELECT "))
+    = 1);
+  check "column detail carries the type"
     (List.exists
-       (fun (c : Httui_lang.Sql.completion) ->
+       (fun (c : C.item) ->
          c.label = "email"
          && match c.detail with Some d -> has_sub d "text" | None -> false)
        (complete "SELECT * FROM users WHERE "));
-  check "table completion is flagged is_table"
-    (List.for_all
-       (fun (c : Httui_lang.Sql.completion) -> c.is_table)
+  check "table detail names its schema"
+    (List.exists
+       (fun (c : C.item) ->
+         c.label = "users" && c.detail = Some "public schema")
        (complete "SELECT * FROM "));
 
   (* --- cross-language ref-vs-column type check --- *)
@@ -841,7 +959,6 @@ let () =
     Httui_lang.Analyze.diagnostics
       ~shapes:[ ("req1", tc_shape) ]
       ~sql_tables_for:(fun _ -> tc_tables col_type)
-      ~doc
       (Httui_lang.Fence_scanner.scan doc)
   in
   check "type mismatch (text column vs number ref) is flagged"
@@ -855,5 +972,30 @@ let () =
           (fun (d : Httui_lang.Analyze.diagnostic) ->
             has_sub d.message "Type mismatch")
           (tc_diags "integer")));
+  (* the schema is looked up by the block's connection= *)
+  let tc_connection fence =
+    let asked = ref [] in
+    let doc =
+      "```http alias=req1\nGET /u\n```\n\n```" ^ fence
+      ^ "\nSELECT * FROM t WHERE email = {{req1.response.body.id}}\n```\n"
+    in
+    let diags =
+      Httui_lang.Analyze.diagnostics
+        ~shapes:[ ("req1", tc_shape) ]
+        ~sql_tables_for:(fun c ->
+          asked := c :: !asked;
+          tc_tables "text")
+        (Httui_lang.Fence_scanner.scan doc)
+    in
+    ( !asked,
+      List.exists
+        (fun (d : Httui_lang.Analyze.diagnostic) ->
+          has_sub d.message "Type mismatch")
+        diags )
+  in
+  check "type check reads the schema of connection="
+    (tc_connection "db-postgres connection=prod" = ([ "prod" ], true));
+  check "a db block without a connection has no schema to check against"
+    (tc_connection "db-postgres" = ([], false));
 
   if !failures > 0 then exit 1

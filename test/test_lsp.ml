@@ -139,6 +139,11 @@ let () =
     (Option.bind caps (member "hoverProvider") = Some (`Bool true));
   check "initialize declares completion"
     (Option.is_some (Option.bind caps (member "completionProvider")));
+  check "completion triggers on ref braces and on qualifier dots"
+    (Option.bind
+       (Option.bind caps (member "completionProvider"))
+       (member "triggerCharacters")
+    = Some (`List [ `String "{"; `String "." ]));
   (* vanilla client did not announce httui.* kinds: the legend must hold
      only the downgraded fallbacks *)
   let legend_types =
@@ -839,6 +844,72 @@ let () =
   let after_cancel = recv_result c3 78 in
   check "request after a cancel still succeeds"
     (member "result" after_cancel <> None);
+
+  (* --- SQL completion keyed by connection= --- the schema cache mirrors
+     the app's table; the fence names the connection in a different case
+     than the cache row, as a hand-typed fence may *)
+  db_exec
+    "CREATE TABLE schema_cache (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+     connection_id TEXT NOT NULL, table_name TEXT NOT NULL, column_name TEXT \
+     NOT NULL, data_type TEXT, cached_at TEXT NOT NULL DEFAULT \
+     (datetime('now')), schema_name TEXT)";
+  db_exec
+    "INSERT INTO schema_cache (connection_id, schema_name, table_name, \
+     column_name, data_type) VALUES ('prod', 'public', 'users', 'id', \
+     'integer'), ('prod', 'public', 'users', 'email', 'text'), ('prod', \
+     'public', 'orders', 'total', 'numeric'), ('other', 'public', 'ghosts', \
+     'boo', 'text')";
+  let sql_doc =
+    "# sql\n\n\
+     ```db-postgres alias=q connection=PROD\n\
+     SELECT * FROM users u WHERE u.\n\
+     ```\n"
+  in
+  send_to c3
+    (notif "textDocument/didChange"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc [ ("uri", `String vault_uri); ("version", `Int 4) ] );
+              ("contentChanges", `List [ `Assoc [ ("text", `String sql_doc) ] ]);
+            ]));
+  let _ = recv_from c3 in
+  let complete_at rid line character =
+    send_to c3
+      (req rid "textDocument/completion"
+         ~params:
+           (`Assoc
+              [
+                ("textDocument", vault_doc);
+                ( "position",
+                  `Assoc [ ("line", `Int line); ("character", `Int character) ]
+                );
+              ]));
+    match member "result" (recv_result c3 rid) with
+    | Some (`List items) -> items
+    | _ -> []
+  in
+  let label_of i =
+    match member "label" i with Some (`String s) -> s | _ -> ""
+  in
+  let alias_cols = complete_at 80 3 30 in
+  check "alias-dot in a db block offers that table's columns as fields"
+    (List.sort compare (List.map label_of alias_cols) = [ "email"; "id" ]
+    && List.for_all (fun i -> member "kind" i = Some (`Int 5)) alias_cols);
+  let table_slot = complete_at 81 3 14 in
+  check "a table slot offers the connection's tables and the keywords"
+    (List.exists
+       (fun i -> label_of i = "users" && member "kind" i = Some (`Int 7))
+       table_slot
+    && List.exists
+         (fun i -> label_of i = "SELECT" && member "kind" i = Some (`Int 14))
+         table_slot
+    && not (List.exists (fun i -> label_of i = "ghosts") table_slot));
+  check "Postgres functions are offered in a db-postgres block"
+    (List.exists
+       (fun i -> label_of i = "DATE_TRUNC" && member "kind" i = Some (`Int 3))
+       table_slot);
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in

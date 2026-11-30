@@ -143,7 +143,7 @@ let field_diagnostic ~resolve (r : Refs.occurrence) segs =
 
 let comparison_ops = [ "="; "<>"; "!="; "<="; ">="; "<"; ">" ]
 
-(* Text strictly between byte offsets [a] and [b] (doc-absolute), trimmed. *)
+(* Text strictly between byte offsets [a] and [b] of [text], trimmed. *)
 let between text a b =
   if b <= a || a < 0 || b > String.length text then ""
   else String.trim (String.sub text a (b - a))
@@ -167,16 +167,22 @@ let column_category tables col =
   in
   match cats with [ c ] -> Some c | _ -> None
 
-(* For db-* block [b], pair each ref compared to a column (`col OP {{ref}}`
+(* For db block [b], pair each ref compared to a column (`col OP {{ref}}`
    or `{{ref}} OP col`) and warn when their type categories are
    incompatible. [resolve_type] turns a ref occurrence into its inferred
-   category (via the shape cache); [tables] is the connection's schema. *)
-let sql_ref_diagnostics ~tables ~resolve_type doc (b : Block.t) =
+   category (via the shape cache); [tables] is the connection's schema.
+   Text is read from the block content; ranges stay doc-absolute. *)
+let sql_ref_diagnostics ~tables ~resolve_type (b : Block.t) =
+  let base = b.content_offset in
+  let gap a z = between b.content (a - base) (z - base) in
   let fields =
-    Sql.walk ~base:b.content_offset b.content
+    Sql.walk b.content
     |> List.filter_map (fun (n : Sql.node) ->
         if n.kind = "field" then
-          Some (String.sub doc n.start_ (n.stop_ - n.start_), n.start_, n.stop_)
+          Some
+            ( String.sub b.content n.start_ (n.stop_ - n.start_),
+              base + n.start_,
+              base + n.stop_ )
         else None)
   in
   Refs.of_block b
@@ -186,13 +192,10 @@ let sql_ref_diagnostics ~tables ~resolve_type doc (b : Block.t) =
       let paired =
         List.find_map
           (fun (name, fs, fe) ->
-            if
-              fe <= r.ref_start
-              && List.mem (between doc fe r.ref_start) comparison_ops
+            if fe <= r.ref_start && List.mem (gap fe r.ref_start) comparison_ops
             then Some name
             else if
-              r.ref_stop <= fs
-              && List.mem (between doc r.ref_stop fs) comparison_ops
+              r.ref_stop <= fs && List.mem (gap r.ref_stop fs) comparison_ops
             then Some name
             else None)
           fields
@@ -216,8 +219,7 @@ let sql_ref_diagnostics ~tables ~resolve_type doc (b : Block.t) =
                 }
           | _ -> None))
 
-let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) ?(doc = "")
-    blocks =
+let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
   List.concat
     (List.mapi
        (fun i (b : Block.t) ->
@@ -260,25 +262,22 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) ?(doc = "")
                  else typo_check ())
            in
            let sql_diags =
-             if not (is_db_lang b.lang) then []
-             else
-               let connection_id =
-                 if String.length b.lang > 3 then
-                   String.sub b.lang 3 (String.length b.lang - 3)
-                 else ""
-               in
-               let resolve_type (r : Refs.occurrence) =
-                 Option.bind
-                   (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope r.name)
-                   (fun ctx ->
-                     match ctx.resolve (List.map fst (segments_of b r)) with
-                     | Found shape ->
-                         Some (Sql_types.of_shape_type (Shape.type_name shape))
-                     | _ -> None)
-               in
-               sql_ref_diagnostics
-                 ~tables:(sql_tables_for connection_id)
-                 ~resolve_type doc b
+             match Block.connection_id b with
+             | None -> []
+             | Some connection_id ->
+                 let resolve_type (r : Refs.occurrence) =
+                   Option.bind
+                     (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope
+                        r.name) (fun ctx ->
+                       match ctx.resolve (List.map fst (segments_of b r)) with
+                       | Found shape ->
+                           Some
+                             (Sql_types.of_shape_type (Shape.type_name shape))
+                       | _ -> None)
+                 in
+                 sql_ref_diagnostics
+                   ~tables:(sql_tables_for connection_id)
+                   ~resolve_type b
            in
            ref_diags @ sql_diags)
        blocks)
@@ -560,6 +559,19 @@ let parse_path_prefix typed =
         else Some (alias, complete)
     | _ -> None
 
+(* Start of the ref body when [offset] sits inside a [{{] opened earlier on
+   the same line with no [}}] in between; [None] otherwise. *)
+let ref_open_at doc ~offset =
+  let rec back j =
+    if j < 1 then None
+    else if doc.[j - 1] = '{' && doc.[j] = '{' then Some (j + 1)
+    else if doc.[j - 1] = '}' && doc.[j] = '}' then None
+    else if doc.[j] = '\n' then None
+    else back (j - 1)
+  in
+  if offset <= 0 || String.length doc = 0 then None
+  else back (min (offset - 1) (String.length doc - 1))
+
 (* completion inside an open [{{] before the cursor (no closing [}}]
    between). Without a dot it offers the aliases in scope plus the
    environment variable names supplied by the caller; after a dot it
@@ -568,18 +580,7 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
   match block_index_at blocks ~offset with
   | None -> []
   | Some (i, _) -> (
-      let open_pos =
-        let rec back j =
-          if j < 1 then None
-          else if doc.[j - 1] = '{' && doc.[j] = '{' then Some (j + 1)
-          else if doc.[j - 1] = '}' && doc.[j] = '}' then None
-          else if doc.[j] = '\n' then None
-          else back (j - 1)
-        in
-        if offset = 0 then None
-        else back (min (offset - 1) (String.length doc - 1))
-      in
-      match open_pos with
+      match ref_open_at doc ~offset with
       | None -> []
       | Some p -> (
           let scope = aliases_above blocks ~index:i in
