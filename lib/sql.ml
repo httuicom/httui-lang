@@ -1,7 +1,8 @@
-(* SQL CST access via the vendored tree-sitter-sql grammar. Phase 1 only
-   parses and exposes a light walk over the named nodes; semantic tokens,
-   schema completion and ref-vs-column type checks build on this in later
-   phases. Offsets are byte offsets into the parsed SQL text. *)
+(* SQL CST access via the vendored tree-sitter-sql grammar: parsing and a
+   light walk over the named nodes, shared by semantic tokens and the
+   ref-vs-column type check. Offsets are byte offsets into the parsed SQL
+   text. Also home of the column schema and dialect types every SQL analysis
+   shares. *)
 
 type node = { kind : string; start_ : int; stop_ : int }
 
@@ -43,3 +44,19 @@ let walk ?(base = 0) source =
    confirm the grammar resolves the expected structure. *)
 let kinds source =
   walk source |> List.map (fun n -> n.kind) |> List.sort_uniq compare
+
+(* Column/table schema supplied by the caller (the LSP reads it from the
+   app's introspection cache), so every SQL analysis stays a pure, testable
+   function over a known schema. *)
+type column = { name : string; data_type : string option }
+type table = { schema : string option; name : string; columns : column list }
+
+(* The dialect named by a db fence: [db-postgres] / [db-mysql] /
+   [db-sqlite]; a bare [db] (or any other suffix) is generic SQL. *)
+type dialect = Postgres | Mysql | Sqlite | Generic
+
+let dialect_of_lang = function
+  | "db-postgres" -> Postgres
+  | "db-mysql" -> Mysql
+  | "db-sqlite" -> Sqlite
+  | _ -> Generic

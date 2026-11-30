@@ -41,6 +41,28 @@ let () =
     (Httui_lang.Block.is_executable { b1 with lang = "db-postgres" });
   check "non-executable json"
     (not (Httui_lang.Block.is_executable { b1 with lang = "json" }));
+  check "executable detection bare db"
+    (Httui_lang.Block.is_executable { b1 with lang = "db" });
+  check "executable detection shell"
+    (Httui_lang.Block.is_executable { b1 with lang = "shell" });
+  let first_block d = List.hd (Httui_lang.Fence_scanner.scan d) in
+  let conn d = Httui_lang.Block.connection_id (first_block d) in
+  check "info pairs are parsed in order"
+    ((first_block
+        "```db-postgres alias=q connection=prod limit=5\nSELECT 1\n```\n")
+       .info
+    = [ ("alias", "q"); ("connection", "prod"); ("limit", "5") ]);
+  check "connection= names the connection"
+    (conn "```db-postgres alias=q connection=prod\nSELECT 1\n```\n"
+    = Some "prod");
+  check "a bare db block names its connection the same way"
+    (conn "```db connection=dev\nSELECT 1\n```\n" = Some "dev");
+  check "a dialect suffix is not a connection"
+    (conn "```db-postgres alias=q\nSELECT 1\n```\n" = None);
+  check "a legacy non-dialect suffix is still a connection"
+    (conn "```db-abc123\nSELECT 1\n```\n" = Some "abc123");
+  check "only db blocks have a connection"
+    (conn "```http connection=x\nGET /\n```\n" = None);
 
   (* unclosed fence extends to EOF *)
   let unclosed = "```http alias=a\nGET /x\n" in
@@ -720,5 +742,508 @@ let () =
        Httui_lang.Semantic_tokens.Sql_comment);
   check "http block emits no sql tokens"
     (not (has_sql_kind toks Httui_lang.Semantic_tokens.Sql_keyword));
+
+  (* --- refs embedded inside SQL (db-* blocks) --- *)
+  let sql_ref_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```db-postgres\n\
+     SELECT * FROM t WHERE id = {{req1.response.body.id}}\n\
+     ```\n"
+  in
+  let sql_ref_blocks = Httui_lang.Fence_scanner.scan sql_ref_doc in
+  let sql_ref_toks = Httui_lang.Semantic_tokens.of_blocks sql_ref_blocks in
+  let ref_name_start =
+    let i = ref 0 and needle = "{{req1" in
+    let rec find j =
+      if j + String.length needle > String.length sql_ref_doc then -1
+      else if String.sub sql_ref_doc j (String.length needle) = needle then
+        j + 2
+      else find (j + 1)
+    in
+    i := find 0;
+    !i
+  in
+  check "ref name inside SQL is an alias token, not a SQL identifier"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Alias
+         && (not t.declaration)
+         && String.sub sql_ref_doc t.t_start (t.t_stop - t.t_start) = "req1")
+       sql_ref_toks);
+  check "ref path segment inside SQL carries a ref_path token"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Ref_path
+         && String.sub sql_ref_doc t.t_start (t.t_stop - t.t_start) = "body")
+       sql_ref_toks);
+  check "SQL highlight does not paint over the embedded ref (holes carved out)"
+    (List.for_all
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         match t.kind with
+         | Httui_lang.Semantic_tokens.Sql_keyword | Sql_identifier | Sql_string
+         | Sql_number | Sql_comment ->
+             (* no SQL token may start at or after the ref name start *)
+             t.t_start < ref_name_start
+         | _ -> true)
+       sql_ref_toks);
+
+  (* --- schema-aware SQL completion --- *)
+  let module C = Httui_lang.Sql_completion in
+  let col name ty = Httui_lang.Sql.{ name; data_type = Some ty } in
+  let sql_tables =
+    Httui_lang.Sql.
+      [
+        {
+          schema = Some "public";
+          name = "users";
+          columns = [ col "id" "integer"; col "email" "text" ];
+        };
+        {
+          schema = Some "public";
+          name = "orders";
+          columns = [ col "total" "numeric"; col "user_id" "integer" ];
+        };
+        {
+          schema = Some "audit";
+          name = "events";
+          columns = [ col "kind" "text" ];
+        };
+      ]
+  in
+  let complete ?(dialect = Httui_lang.Sql.Generic) text =
+    C.complete ~dialect ~tables:sql_tables ~text ~offset:(String.length text) ()
+  in
+  (* [|] marks the cursor *)
+  let complete_at ?(dialect = Httui_lang.Sql.Generic) marked =
+    let i = String.index marked '|' in
+    let text =
+      String.sub marked 0 i
+      ^ String.sub marked (i + 1) (String.length marked - i - 1)
+    in
+    C.complete ~dialect ~tables:sql_tables ~text ~offset:i ()
+  in
+  let labels_of kind items =
+    List.filter_map
+      (fun (c : C.item) -> if c.kind = kind then Some c.label else None)
+      items
+    |> List.sort compare
+  in
+  let tables_of = labels_of C.Table and columns_of = labels_of C.Column in
+  let has_label l items = List.exists (fun (c : C.item) -> c.label = l) items in
+  check "dialect from fence lang"
+    (Httui_lang.Sql.dialect_of_lang "db" = Httui_lang.Sql.Generic
+    && Httui_lang.Sql.dialect_of_lang "db-postgres" = Httui_lang.Sql.Postgres
+    && Httui_lang.Sql.dialect_of_lang "db-mysql" = Httui_lang.Sql.Mysql
+    && Httui_lang.Sql.dialect_of_lang "db-sqlite" = Httui_lang.Sql.Sqlite);
+  check "completion after FROM offers every table"
+    (tables_of (complete "SELECT * FROM ") = [ "events"; "orders"; "users" ]);
+  check "the partial word is left for the client to filter"
+    (tables_of (complete "SELECT * FROM us") = [ "events"; "orders"; "users" ]);
+  check "a table slot also offers keywords and the schemas"
+    (let cs = complete "SELECT * FROM " in
+     has_label "SELECT" cs && labels_of C.Schema cs = [ "audit"; "public" ]);
+  check "a single schema is not offered as a qualifier"
+    (labels_of C.Schema
+       (C.complete
+          ~tables:[ List.hd sql_tables ]
+          ~text:"SELECT * FROM " ~offset:14 ())
+    = []);
+  check "after WHERE only the columns of tables in scope are offered"
+    (columns_of (complete "SELECT * FROM users WHERE ") = [ "email"; "id" ]);
+  check "with no table in scope every column is offered"
+    (let cs = columns_of (complete "SELECT ") in
+     List.mem "total" cs && List.mem "kind" cs && List.mem "email" cs);
+  check "table-dot offers that table's columns and no keywords"
+    (let cs = complete "SELECT users." in
+     columns_of cs = [ "email"; "id" ] && labels_of C.Keyword cs = []);
+  check "alias-dot resolves FROM users u"
+    (columns_of (complete "SELECT * FROM users u WHERE u.") = [ "email"; "id" ]);
+  check "AS and JOIN aliases resolve, even when declared after the cursor"
+    (columns_of
+       (complete_at
+          "SELECT o.| FROM users AS u JOIN orders o ON o.user_id = u.id")
+    = [ "total"; "user_id" ]);
+  check "an unknown qualifier offers nothing"
+    (complete "SELECT * FROM users WHERE x." = []);
+  check "a schema qualifier lists that schema's tables"
+    (tables_of (complete "SELECT * FROM audit.") = [ "events" ]);
+  check "a schema.table qualifier lists its columns"
+    (columns_of (complete "SELECT audit.events.") = [ "kind" ]);
+  check "a comma in a FROM list is a table slot"
+    (tables_of (complete "SELECT * FROM users, ")
+    = [ "events"; "orders"; "users" ]);
+  check "a comma in a select list is a column slot"
+    (let cs = complete_at "SELECT id, | FROM users" in
+     columns_of cs = [ "email"; "id" ] && tables_of cs = []);
+  check "INSERT INTO t ( offers t's columns"
+    (columns_of (complete "INSERT INTO orders (") = [ "total"; "user_id" ]);
+  check "UPDATE t SET offers t's columns"
+    (columns_of (complete "UPDATE users SET ") = [ "email"; "id" ]);
+  check "scope is per statement"
+    (columns_of (complete "SELECT * FROM orders;\nSELECT * FROM users WHERE ")
+    = [ "email"; "id" ]);
+  check "table names match case-insensitively"
+    (columns_of (complete "SELECT * FROM USERS WHERE ") = [ "email"; "id" ]);
+  check "a quoted table name and its alias resolve"
+    (columns_of (complete "SELECT * FROM \"users\" u WHERE u.")
+    = [ "email"; "id" ]);
+  check "nothing inside a string literal"
+    (complete "SELECT * FROM users WHERE email = 'ab" = []);
+  check "nothing inside a line comment" (complete "-- pick from us" = []);
+  check "nothing inside a block comment" (complete "SELECT /* from " = []);
+  check "nothing inside an open ref"
+    (complete "SELECT * FROM users WHERE id = {{req1." = []);
+  check "completion resumes after a closed ref"
+    (columns_of (complete "SELECT * FROM users WHERE id = {{req1.id}} AND ")
+    = [ "email"; "id" ]);
+  check "a doubled quote does not end the literal"
+    (columns_of (complete "SELECT * FROM users WHERE email = 'it''s' AND ")
+    = [ "email"; "id" ]);
+  check "MySQL backslash escapes inside literals"
+    (columns_of
+       (complete ~dialect:Httui_lang.Sql.Mysql
+          "SELECT * FROM users WHERE email = 'it\\'s' AND ")
+    = [ "email"; "id" ]);
+  check "dialect keywords: RETURNING on Postgres only"
+    (has_label "RETURNING" (complete ~dialect:Httui_lang.Sql.Postgres "SELECT ")
+    && not (has_label "RETURNING" (complete "SELECT ")));
+  check "dialect keywords: MySQL and SQLite extras"
+    (has_label "STRAIGHT_JOIN"
+       (complete ~dialect:Httui_lang.Sql.Mysql "SELECT ")
+    && has_label "PRAGMA" (complete ~dialect:Httui_lang.Sql.Sqlite "SELECT "));
+  check "dialect functions: DATE_TRUNC on Postgres, not on SQLite"
+    (has_label "DATE_TRUNC"
+       (complete ~dialect:Httui_lang.Sql.Postgres "SELECT ")
+    && not
+         (has_label "DATE_TRUNC"
+            (complete ~dialect:Httui_lang.Sql.Sqlite "SELECT ")));
+  check "generic SQL still offers the common aggregates"
+    (labels_of C.Function (complete "SELECT ") |> List.mem "COUNT");
+  check "a word that is both keyword and function is listed once"
+    (List.length
+       (List.filter
+          (fun (c : C.item) -> c.label = "CASE")
+          (complete ~dialect:Httui_lang.Sql.Postgres "SELECT "))
+    = 1);
+  check "column detail carries the type"
+    (List.exists
+       (fun (c : C.item) ->
+         c.label = "email"
+         && match c.detail with Some d -> has_sub d "text" | None -> false)
+       (complete "SELECT * FROM users WHERE "));
+  check "table detail names its schema"
+    (List.exists
+       (fun (c : C.item) ->
+         c.label = "users" && c.detail = Some "public schema")
+       (complete "SELECT * FROM "));
+
+  (* --- cross-language ref-vs-column type check --- *)
+  let tc_shape =
+    Httui_lang.Shape.(Object_ [ ("body", Object_ [ ("id", Scalar "number") ]) ])
+  in
+  let tc_tables col_type =
+    [
+      Httui_lang.Sql.
+        {
+          schema = None;
+          name = "t";
+          columns = [ { name = "email"; data_type = Some col_type } ];
+        };
+    ]
+  in
+  let tc_diags col_type =
+    let doc =
+      "```http alias=req1\n\
+       GET /u\n\
+       ```\n\n\
+       ```db-pg\n\
+       SELECT * FROM t WHERE email = {{req1.response.body.id}}\n\
+       ```\n"
+    in
+    Httui_lang.Analyze.diagnostics
+      ~shapes:[ ("req1", tc_shape) ]
+      ~sql_tables_for:(fun _ -> tc_tables col_type)
+      (Httui_lang.Fence_scanner.scan doc)
+  in
+  check "type mismatch (text column vs number ref) is flagged"
+    (List.exists
+       (fun (d : Httui_lang.Analyze.diagnostic) ->
+         has_sub d.message "Type mismatch" && has_sub d.message "email")
+       (tc_diags "text"));
+  check "compatible types (numeric column vs number ref) are not flagged"
+    (not
+       (List.exists
+          (fun (d : Httui_lang.Analyze.diagnostic) ->
+            has_sub d.message "Type mismatch")
+          (tc_diags "integer")));
+  (* the schema is looked up by the block's connection=, for a dialect fence
+     and for a bare db fence alike *)
+  let tc_connection fence =
+    let asked = ref [] in
+    let doc =
+      "```http alias=req1\nGET /u\n```\n\n```" ^ fence
+      ^ "\nSELECT * FROM t WHERE email = {{req1.response.body.id}}\n```\n"
+    in
+    let diags =
+      Httui_lang.Analyze.diagnostics
+        ~shapes:[ ("req1", tc_shape) ]
+        ~sql_tables_for:(fun c ->
+          asked := c :: !asked;
+          tc_tables "text")
+        (Httui_lang.Fence_scanner.scan doc)
+    in
+    ( !asked,
+      List.exists
+        (fun (d : Httui_lang.Analyze.diagnostic) ->
+          has_sub d.message "Type mismatch")
+        diags )
+  in
+  check "type check reads the schema of connection="
+    (tc_connection "db-postgres connection=prod" = ([ "prod" ], true));
+  check "type check runs in a bare db block"
+    (tc_connection "db connection=dev" = ([ "dev" ], true));
+  check "a db block without a connection has no schema to check against"
+    (tc_connection "db-postgres" = ([], false));
+
+  (* --- bare db and shell blocks --- *)
+  let find_at doc needle =
+    let n = String.length needle in
+    let rec go i =
+      if i + n > String.length doc then failwith ("not found: " ^ needle)
+      else if String.sub doc i n = needle then i
+      else go (i + 1)
+    in
+    go 0
+  in
+  let text_of doc (d : Httui_lang.Analyze.diagnostic) =
+    String.sub doc d.start_ (d.stop_ - d.start_)
+  in
+  let bare_doc =
+    "```db alias=q connection=dev\n\
+     SELECT id FROM users\n\
+     ```\n\n\
+     ```http alias=a\n\
+     GET /x/{{q.response.rows}}?n={{\n\
+     ```\n"
+  in
+  let bare_blocks = Httui_lang.Fence_scanner.scan bare_doc in
+  check "a ref to a bare db alias is in scope"
+    (Httui_lang.Analyze.diagnostics bare_blocks = []);
+  check "a bare db alias is offered with its fence lang"
+    (Httui_lang.Analyze.completion_at bare_doc bare_blocks
+       ~offset:(find_at bare_doc "?n={{" + 5)
+    |> List.exists (fun (i : Httui_lang.Analyze.completion_item) ->
+        i.label = "q" && i.block_lang = Some "db"));
+  check "a bare db block is highlighted as SQL"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Sql_keyword
+         && String.sub bare_doc t.t_start (t.t_stop - t.t_start) = "SELECT")
+       (Httui_lang.Semantic_tokens.of_blocks bare_blocks));
+  check "db results keep the first-row view in a bare db block"
+    (Httui_lang.Analyze.diagnostics
+       ~shapes:
+         [
+           ( "q",
+             S.Object_
+               [
+                 ( "results",
+                   S.Array_
+                     (Some
+                        (S.Object_
+                           [
+                             ( "rows",
+                               S.Array_
+                                 (Some (S.Object_ [ ("id", S.Scalar "number") ]))
+                             );
+                           ])) );
+               ] );
+         ]
+       (Httui_lang.Fence_scanner.scan
+          "```db alias=q\n\
+           SELECT 1\n\
+           ```\n\n\
+           ```http alias=a\n\
+           GET /{{q.response.id}}\n\
+           ```\n")
+    = []);
+
+  let shell_doc =
+    "```shell alias=hi cwd=.\n\
+     echo {{TOKEN}} {{ghost.id}} {{a.b}}\n\
+     ```\n\n\
+     ```http alias=req\n\
+     GET \
+     https://x.dev/{{hi.stdout}}?c={{hi.exit_code}}&p={{$prev.stdout}}&r={{hi.response.stderr}}\n\
+     ```\n"
+  in
+  let shell_blocks = Httui_lang.Fence_scanner.scan shell_doc in
+  let shell_shapes = [ ("hi", S.shell_result) ] in
+  check "refs inside a shell command are analyzed"
+    (match Httui_lang.Analyze.diagnostics shell_blocks with
+    | [ d1; d2 ] ->
+        text_of shell_doc d1 = "ghost"
+        && text_of shell_doc d2 = "a"
+        && d1.severity = Httui_lang.Analyze.Error
+    | _ -> false);
+  check "direct shell refs type-check against the recorded shape"
+    (List.length
+       (Httui_lang.Analyze.diagnostics ~shapes:shell_shapes shell_blocks)
+    = 2);
+  let shell_typo_doc =
+    "```shell alias=hi\nls\n```\n\n```http alias=r\nGET /{{hi.stdot}}\n```\n"
+  in
+  check "a shell field typo warns with a suggestion"
+    (match
+       Httui_lang.Analyze.diagnostics ~shapes:shell_shapes
+         (Httui_lang.Fence_scanner.scan shell_typo_doc)
+     with
+    | [ d ] ->
+        d.severity = Httui_lang.Analyze.Warning
+        && text_of shell_typo_doc d = "stdot"
+        && has_sub d.message "did you mean 'stdout'?"
+    | _ -> false);
+  check "a shell alias without a recorded shape stays untyped"
+    (Httui_lang.Analyze.diagnostics
+       (Httui_lang.Fence_scanner.scan
+          "```shell alias=hi\n\
+           ls\n\
+           ```\n\n\
+           ```http alias=r\n\
+           GET /{{hi.whatever.deep}}\n\
+           ```\n")
+    = []);
+  let shell_compl_doc =
+    "```shell alias=hi\nls\n```\n\n```http alias=r\nGET /{{hi.\n```\n"
+  in
+  let shell_compl_blocks = Httui_lang.Fence_scanner.scan shell_compl_doc in
+  let shell_dot = find_at shell_compl_doc "{{hi." + 5 in
+  let field_labels items =
+    List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label) items
+  in
+  check "shell path completion offers the result fields before any run"
+    (let ls =
+       field_labels
+         (Httui_lang.Analyze.completion_at shell_compl_doc shell_compl_blocks
+            ~offset:shell_dot)
+     in
+     List.mem "stdout" ls && List.mem "exit_code" ls
+     && List.mem "duration_ms" ls);
+  check "shell path completion prefers the recorded shape"
+    (field_labels
+       (Httui_lang.Analyze.completion_at
+          ~shapes:
+            [
+              ( "hi",
+                S.Object_
+                  [
+                    ("stdout", S.Scalar "string"); ("custom", S.Scalar "number");
+                  ] );
+            ]
+          shell_compl_doc shell_compl_blocks ~offset:shell_dot)
+    = [ "stdout"; "custom" ]);
+  let shell_ref_doc =
+    "```http alias=req\nGET /u\n```\n\n```shell alias=hi\necho {{\n```\n"
+  in
+  check "ref completion works inside a shell command"
+    (field_labels
+       (Httui_lang.Analyze.completion_at
+          ~env_keys:[ ("TOKEN", false) ]
+          shell_ref_doc
+          (Httui_lang.Fence_scanner.scan shell_ref_doc)
+          ~offset:(find_at shell_ref_doc "echo {{" + 7))
+    = [ "req"; "TOKEN" ]);
+  check "hover on an env var inside a shell command"
+    (match
+       Httui_lang.Analyze.hover_at
+         ~env_keys:[ ("TOKEN", true) ]
+         shell_blocks
+         ~offset:(find_at shell_doc "TOKEN")
+     with
+    | Some h -> has_sub h.markdown "environment variable"
+    | None -> false);
+  check "hover on a typed shell ref shows the field type and last value"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes:shell_shapes
+         ~values:
+           [ ("hi", (V.Object_ [ ("stdout", V.String "ok") ], "success")) ]
+         shell_blocks
+         ~offset:(find_at shell_doc "stdout}}")
+     with
+    | Some h ->
+        has_sub h.markdown "`string`"
+        && has_sub h.markdown "last value: `\"ok\"`"
+    | None -> false);
+  check "$prev points at a shell block above"
+    (match
+       Httui_lang.Analyze.hover_at shell_blocks
+         ~offset:(find_at shell_doc "$prev" + 1)
+     with
+    | Some h -> has_sub h.markdown "previous block" && has_sub h.markdown "'hi'"
+    | None -> false);
+  check "a value preview reads through the optional response segment"
+    (V.resolve_direct
+       ~response:(V.Object_ [ ("stderr", V.String "warn") ])
+       [ "response"; "stderr" ]
+    = Some (V.String "warn"));
+  let shell_toks = Httui_lang.Semantic_tokens.of_blocks shell_blocks in
+  let shell_tok kind text =
+    List.exists
+      (fun (t : Httui_lang.Semantic_tokens.t) ->
+        t.kind = kind
+        && String.sub shell_doc t.t_start (t.t_stop - t.t_start) = text)
+      shell_toks
+  in
+  check "shell fence lang, info and alias declaration are tokens"
+    (shell_tok Httui_lang.Semantic_tokens.Fence_lang "shell"
+    && shell_tok Httui_lang.Semantic_tokens.Fence_info "cwd=."
+    && shell_tok Httui_lang.Semantic_tokens.Alias "hi");
+  check "refs inside a shell command are tokens"
+    (shell_tok Httui_lang.Semantic_tokens.Env_var "TOKEN"
+    && List.exists
+         (fun (t : Httui_lang.Semantic_tokens.t) ->
+           t.unresolved
+           && String.sub shell_doc t.t_start (t.t_stop - t.t_start) = "ghost")
+         shell_toks);
+  check "a shell command carries no SQL or HTTP tokens"
+    (let shell_body_end = find_at shell_doc "```\n\n```http" in
+     List.for_all
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.t_start >= shell_body_end
+         ||
+         match t.kind with
+         | Httui_lang.Semantic_tokens.Sql_keyword | Sql_identifier | Sql_string
+         | Sql_number | Sql_comment | Http_method | Http_header_name
+         | Http_header_value ->
+             false
+         | _ -> true)
+       shell_toks);
+
+  (* only executable blocks declare aliases or carry analyzable refs *)
+  let prose_doc =
+    "```json alias=x\n\
+     {\"v\": \"{{\"}\n\
+     ```\n\n\
+     ```http alias=a\n\
+     GET /{{x.id}}\n\
+     ```\n"
+  in
+  let prose_blocks = Httui_lang.Fence_scanner.scan prose_doc in
+  check "an alias on a non-executable fence is not in scope"
+    (match Httui_lang.Analyze.diagnostics prose_blocks with
+    | [ d ] -> has_sub d.message "Unknown block alias 'x'"
+    | _ -> false);
+  check "no ref completion inside a non-executable fence"
+    (Httui_lang.Analyze.completion_at prose_doc prose_blocks
+       ~offset:(find_at prose_doc "\"{{" + 3)
+    = []);
+  check "no alias definition on a non-executable fence"
+    ( Httui_lang.Analyze.symbol_at prose_blocks
+        ~offset:(find_at prose_doc "x.id")
+    |> function
+      | Some s -> s.decl_range = None
+      | None -> true );
 
   if !failures > 0 then exit 1

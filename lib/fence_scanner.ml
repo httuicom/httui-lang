@@ -70,6 +70,7 @@ type pending = {
   lang_offset : int;
   alias : string option;
   alias_offset : int option;
+  info : (string * string) list;
   info_tokens : (int * int) list;
   content_offset : int;
   open_line : int;
@@ -81,6 +82,7 @@ let block_of (p : pending) content =
     lang_offset = p.lang_offset;
     alias = p.alias;
     alias_offset = p.alias_offset;
+    info = p.info;
     info_tokens = p.info_tokens;
     content;
     content_offset = p.content_offset;
@@ -129,6 +131,7 @@ let scan doc =
                   lang_offset = info_base + lang_off;
                   alias;
                   alias_offset;
+                  info = List.map (fun (k, v, _, _, _) -> (k, v)) pairs;
                   info_tokens;
                   content_offset;
                   open_line = !line_no;

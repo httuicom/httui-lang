@@ -84,7 +84,10 @@ let values_for_uri uri =
 let publish_diagnostics uri text =
   let blocks = Httui_lang.Fence_scanner.scan text in
   let diagnostics =
-    Httui_lang.Analyze.diagnostics ~shapes:(shapes_for_uri uri) blocks
+    Httui_lang.Analyze.diagnostics ~shapes:(shapes_for_uri uri)
+      ~sql_tables_for:(fun connection_id ->
+        Sql_schema_store.tables_for ~connection_id)
+      blocks
     |> List.map (fun (d : Httui_lang.Analyze.diagnostic) ->
         T.Diagnostic.create
           ~range:(range_of_offsets text ~start:d.start_ ~stop:d.stop_)
@@ -218,7 +221,7 @@ let on_initialize (r : Jsonrpc.Request.t) =
               ~change:T.TextDocumentSyncKind.Full ()))
       ~hoverProvider:(`Bool true)
       ~completionProvider:
-        (T.CompletionOptions.create ~triggerCharacters:[ "{" ] ())
+        (T.CompletionOptions.create ~triggerCharacters:[ "{"; "." ] ())
       ~semanticTokensProvider:
         (`SemanticTokensOptions
            (T.SemanticTokensOptions.create
@@ -269,12 +272,43 @@ let on_hover (r : Jsonrpc.Request.t) =
           in
           respond r.id (T.Hover.yojson_of_t hover))
 
+(* Schema-aware SQL completion inside a db block, when the cursor is not in a
+   `{{ref}}`. The dialect comes from the fence lang; the column schema from
+   the app's introspection cache, keyed by the block's [connection=]. Every
+   candidate for the slot is returned — the client filters and ranks. *)
+let sql_completion_items text blocks ~offset =
+  match Httui_lang.Analyze.block_index_at blocks ~offset with
+  | Some (_, b)
+    when Httui_lang.Block.is_db b
+         && Httui_lang.Analyze.ref_open_at text ~offset = None ->
+      let tables =
+        match Httui_lang.Block.connection_id b with
+        | Some connection_id -> Sql_schema_store.tables_for ~connection_id
+        | None -> []
+      in
+      Httui_lang.Sql_completion.complete
+        ~dialect:(Httui_lang.Sql.dialect_of_lang b.lang)
+        ~tables ~text:b.content
+        ~offset:(offset - b.content_offset)
+        ()
+      |> List.map (fun (c : Httui_lang.Sql_completion.item) ->
+          T.CompletionItem.create ~label:c.label
+            ~kind:
+              (match c.kind with
+              | Httui_lang.Sql_completion.Table -> T.CompletionItemKind.Class
+              | Column -> T.CompletionItemKind.Field
+              | Keyword -> T.CompletionItemKind.Keyword
+              | Function -> T.CompletionItemKind.Function
+              | Schema -> T.CompletionItemKind.Module)
+            ?detail:c.detail ())
+  | _ -> []
+
 let on_completion (r : Jsonrpc.Request.t) =
   let p = T.CompletionParams.t_of_yojson (params_json r.params) in
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      let items =
+      let ref_items =
         Httui_lang.Analyze.completion_at
           ~env_keys:
             (Env_store.keys_for
@@ -296,7 +330,17 @@ let on_completion (r : Jsonrpc.Request.t) =
                     ()
                 else
                   T.CompletionItem.create ~label:it.label
-                    ~kind:T.CompletionItemKind.Variable ~detail:"block alias" ())
+                    ~kind:T.CompletionItemKind.Variable
+                    ~detail:
+                      (match it.block_lang with
+                      | Some lang -> "block alias · " ^ lang
+                      | None -> "block alias")
+                    ())
+      in
+      (* Outside a `{{ref}}`, a db block offers schema-aware SQL completion. *)
+      let items =
+        if ref_items <> [] then ref_items
+        else sql_completion_items text blocks ~offset
       in
       respond r.id (`List (List.map T.CompletionItem.yojson_of_t items)))
 

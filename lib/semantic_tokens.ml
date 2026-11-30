@@ -126,13 +126,11 @@ let sql_tokens (b : Block.t) ~ref_spans =
       subtract_holes ~s ~e ref_spans
       |> List.map (fun (s, e) -> plain ~start_:s ~stop_:e kind))
 
+(* Shell commands have no body grammar: a shell block carries its fence and
+   ref tokens only. *)
 let body_tokens (b : Block.t) ~ref_spans =
-  let starts_with pre s =
-    String.length s >= String.length pre
-    && String.sub s 0 (String.length pre) = pre
-  in
   if b.Block.lang = "http" then http_tokens b ~ref_spans
-  else if starts_with "db-" b.lang then sql_tokens b ~ref_spans
+  else if Block.is_db b then sql_tokens b ~ref_spans
   else []
 
 let of_blocks ?(env_keys = []) blocks =

@@ -18,10 +18,10 @@
   (ocaml (>= 5.1.0))
   dune
   (tree-sitter (>= 0.1.0))
-  lsp
-  jsonrpc
-  yojson
-  caqti
-  caqti-driver-sqlite3
-  toml
-  uri))
+  (lsp (and (>= 1.25.0) (< 1.26.0)))
+  (jsonrpc (and (>= 1.25.0) (< 1.26.0)))
+  (yojson (and (>= 3.0.0) (< 4.0.0)))
+  (caqti (and (>= 2.1.0) (< 3.0.0)))
+  (caqti-driver-sqlite3 (and (>= 2.1.0) (< 3.0.0)))
+  (toml (and (>= 7.0.0) (< 8.0.0)))
+  (uri (and (>= 4.2.0) (< 5.0.0)))))
