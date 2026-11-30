@@ -14,13 +14,13 @@ depends: [
   "ocaml" {>= "5.1.0"}
   "dune" {>= "3.10"}
   "tree-sitter" {>= "0.1.0"}
-  "lsp"
-  "jsonrpc"
-  "yojson"
+  "lsp" {>= "1.25.0" & < "1.26.0"}
+  "jsonrpc" {>= "1.25.0" & < "1.26.0"}
+  "yojson" {>= "3.0.0" & < "4.0.0"}
   "caqti" {>= "2.1.0" & < "3.0.0"}
   "caqti-driver-sqlite3" {>= "2.1.0" & < "3.0.0"}
-  "toml"
-  "uri"
+  "toml" {>= "7.0.0" & < "8.0.0"}
+  "uri" {>= "4.2.0" & < "5.0.0"}
   "odoc" {with-doc}
 ]
 build: [
