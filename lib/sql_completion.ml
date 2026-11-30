@@ -80,15 +80,15 @@ let lex ~dialect text =
       mark s e false;
       i := e
     end
-    else if c = '/' && s + 1 < n && text.[s + 1] = '*' then
-      begin match find_from text (s + 2) "*/" with
+    else if c = '/' && s + 1 < n && text.[s + 1] = '*' then begin
+      match find_from text (s + 2) "*/" with
       | Some j ->
           mark s (j + 2) true;
           i := j + 2
       | None ->
           mark s n false;
           i := n
-      end
+    end
     else if c = '{' && s + 1 < n && text.[s + 1] = '{' then begin
       (* a ref is a value; an unclosed one ends with its line *)
       let eol = eol_from text s in
