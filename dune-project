@@ -21,7 +21,7 @@
   lsp
   jsonrpc
   yojson
-  caqti
-  caqti-driver-sqlite3
+  (caqti (and (>= 2.1.0) (< 3.0.0)))
+  (caqti-driver-sqlite3 (and (>= 2.1.0) (< 3.0.0)))
   toml
   uri))

@@ -17,8 +17,8 @@ depends: [
   "lsp"
   "jsonrpc"
   "yojson"
-  "caqti"
-  "caqti-driver-sqlite3"
+  "caqti" {>= "2.1.0" & < "3.0.0"}
+  "caqti-driver-sqlite3" {>= "2.1.0" & < "3.0.0"}
   "toml"
   "uri"
   "odoc" {with-doc}
