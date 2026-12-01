@@ -451,6 +451,8 @@ let () =
                                       `String "httui.alias";
                                       `String "httui.env_var";
                                       `String "httui.ref_path";
+                                      `String "boolean";
+                                      `String "punctuation";
                                     ] );
                                 ( "tokenModifiers",
                                   `List
@@ -479,6 +481,10 @@ let () =
   check "announcing client gets httui.* legend"
     (List.mem (`String "httui.alias") legend2
     && List.mem (`String "httui.ref_path") legend2);
+  check "announcing client gets boolean and punctuation, not their fallbacks"
+    (List.mem (`String "boolean") legend2
+    && List.mem (`String "punctuation") legend2
+    && not (List.mem (`String "operator") legend2));
   send_to c2 (notif "initialized" ~params:(`Assoc []));
   send_to c2
     (notif "textDocument/didOpen"
@@ -504,18 +510,17 @@ let () =
     | Some (`List l) -> List.map (function `Int i -> i | _ -> -1) l
     | _ -> []
   in
-  (* legend (sorted, after SQL kinds and the operator type joined the
-     fallbacks): comment=0, httui.alias=1, httui.env_var=2, httui.ref_path=3,
-     keyword=4, number=5, operator=6, parameter=7, property=8, string=9,
-     variable=10. Opening fence of req1 on line 2: lang [http] at char 3
-     (keyword=4), info [alias=] at char 8 (parameter=7), declaration [req1] at
-     char 14 (httui.alias=1, declaration bit), then [GET] on line 3
-     (keyword=4). *)
+  (* legend (sorted): boolean=0, comment=1, httui.alias=2, httui.env_var=3,
+     httui.ref_path=4, keyword=5, number=6, parameter=7, property=8,
+     punctuation=9, string=10, variable=11. Opening fence of req1 on line 2:
+     lang [http] at char 3 (keyword=5), info [alias=] at char 8
+     (parameter=7), declaration [req1] at char 14 (httui.alias=2, declaration
+     bit), then [GET] on line 3 (keyword=5). *)
   check "tokens start with fence lang, info, alias decl, method"
     (match data2 with
-    | 2 :: 3 :: 4 :: 4 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 7
-      :: 0 (* alias= -> fence info *) :: 0 :: 6 :: 4 :: 1
-      :: 1 (* req1 -> alias declaration *) :: 1 :: 0 :: 3 :: 4
+    | 2 :: 3 :: 4 :: 5 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 7
+      :: 0 (* alias= -> fence info *) :: 0 :: 6 :: 4 :: 2
+      :: 1 (* req1 -> alias declaration *) :: 1 :: 0 :: 3 :: 5
       :: 0 (* GET -> method *) :: _ ->
         true
     | _ -> false);

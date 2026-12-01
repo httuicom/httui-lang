@@ -151,9 +151,16 @@ let compute_legend ~announced_types ~announced_modifiers =
       pick "httui.sql_number" "number";
       pick "httui.sql_comment" "comment";
     ]
-    (* standard types of the kinds that have no httui.* name: comments,
-       JSON and query-line tokens *)
-    @ [ "comment"; "keyword"; "number"; "operator"; "property"; "string" ]
+    (* comments, JSON and query-line tokens: standard types, plus the
+       spec's [boolean] and [punctuation] where the client renders them *)
+    @ [
+        "comment";
+        "number";
+        "property";
+        "string";
+        pick "boolean" "keyword";
+        pick "punctuation" "operator";
+      ]
   in
   legend_types := List.sort_uniq compare names;
   legend_modifiers :=
@@ -195,7 +202,8 @@ let type_index (kind : Httui_lang.Semantic_tokens.kind) =
     | Httui_lang.Semantic_tokens.Sql_comment ->
         if mem "httui.sql_comment" then "httui.sql_comment" else "comment"
     | Httui_lang.Semantic_tokens.Comment -> "comment"
-    | Httui_lang.Semantic_tokens.Punctuation -> "operator"
+    | Httui_lang.Semantic_tokens.Punctuation ->
+        if mem "punctuation" then "punctuation" else "operator"
     | Httui_lang.Semantic_tokens.Json_key | Httui_lang.Semantic_tokens.Query_key
       ->
         "property"
@@ -203,7 +211,8 @@ let type_index (kind : Httui_lang.Semantic_tokens.kind) =
     | Httui_lang.Semantic_tokens.Query_value ->
         "string"
     | Httui_lang.Semantic_tokens.Json_number -> "number"
-    | Httui_lang.Semantic_tokens.Json_literal -> "keyword"
+    | Httui_lang.Semantic_tokens.Json_literal ->
+        if mem "boolean" then "boolean" else "keyword"
   in
   let rec idx i = function
     | [] -> 0
