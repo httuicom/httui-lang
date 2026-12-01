@@ -561,8 +561,8 @@ let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                           "**%s** — environment variable %s\n\nvalue: `%s`"
                           r.name source (env_value_preview v)
                     | false, None ->
-                        Printf.sprintf "**%s** — environment variable %s"
-                          r.name source)
+                        Printf.sprintf "**%s** — environment variable %s" r.name
+                          source)
                 | false, None, None ->
                     Printf.sprintf
                       "**%s** — environment variable or block alias (resolved \
