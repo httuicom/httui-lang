@@ -394,6 +394,80 @@ let () =
             | _ -> false)
           db_toks));
 
+  (* query continuation lines, [#] lines and JSON bodies *)
+  let body_doc =
+    "```http alias=a\n\
+     POST /x\n\
+     ?page=2&size={{N}}\n\
+     # a comment\n\
+     # ?off=1\n\
+     Content-Type: application/json\n\n\
+     {\"name\": \"ana\", \"n\": -3.5e2, \"ok\": true, \"x\": null, \"t\": \
+     \"{{T}}\"}\n\
+     ```\n"
+  in
+  let kinds_of doc =
+    Httui_lang.Semantic_tokens.of_blocks (Httui_lang.Fence_scanner.scan doc)
+    |> List.map (fun (t : Httui_lang.Semantic_tokens.t) ->
+        (String.sub doc t.t_start (t.t_stop - t.t_start), t.kind))
+  in
+  let body_kinds = kinds_of body_doc in
+  let module K = Httui_lang.Semantic_tokens in
+  let has_tok text kind = List.mem (text, kind) body_kinds in
+  check "a query line splits into keys, values and punctuation"
+    (has_tok "?" K.Punctuation && has_tok "page" K.Query_key
+   && has_tok "=" K.Punctuation && has_tok "2" K.Query_value
+   && has_tok "&" K.Punctuation && has_tok "size" K.Query_key);
+  check "a ref in a query value keeps its own tokens"
+    (has_tok "N" K.Env_var
+    && List.filter (fun (_, k) -> k = K.Query_value) body_kinds
+       = [ ("2", K.Query_value) ]);
+  check "comment and disabled lines are comments"
+    (has_tok "# a comment" K.Comment && has_tok "# ?off=1" K.Comment);
+  check "a JSON body has keys, strings, numbers, literals and punctuation"
+    (has_tok "\"name\"" K.Json_key
+    && has_tok "\"ana\"" K.Json_string
+    && has_tok "-3.5e2" K.Json_number
+    && has_tok "true" K.Json_literal
+    && has_tok "null" K.Json_literal
+    && has_tok "{" K.Punctuation && has_tok ":" K.Punctuation
+    && has_tok "," K.Punctuation);
+  check "a ref inside a JSON string is carved out of the string"
+    (has_tok "T" K.Env_var && not (has_tok "\"{{T}}\"" K.Json_string));
+  check "body tokens never overlap"
+    (let rec disjoint = function
+       | (a : K.t) :: (b :: _ as rest) -> a.t_stop <= b.t_start && disjoint rest
+       | _ -> true
+     in
+     disjoint
+       (Httui_lang.Semantic_tokens.of_blocks
+          (Httui_lang.Fence_scanner.scan body_doc)));
+  check "a non-JSON body gets no JSON tokens"
+    (kinds_of "```http\nPOST /x\n\nname=ana&n=1\n```\n"
+    |> List.for_all (fun (_, k) ->
+        match k with
+        | K.Json_key | K.Json_string | K.Json_number | K.Json_literal
+        | K.Punctuation ->
+            false
+        | _ -> true));
+  let shell_doc =
+    "```shell alias=s\n\
+     # setup {{X}} here\n\
+    \  # indented\n\
+     echo hi # trailing\n\
+     ```\n"
+  in
+  let shell_kinds = kinds_of shell_doc in
+  check "shell comment lines are comments, refs carved out"
+    (List.mem ("# setup ", K.Comment) shell_kinds
+    && List.mem (" here", K.Comment) shell_kinds
+    && List.mem ("# indented", K.Comment) shell_kinds);
+  check "a trailing shell comment is not a comment line"
+    (not
+       (List.exists
+          (fun (t, k) -> k = K.Comment && has t "trailing")
+          shell_kinds));
+
   (* a request line that does not parse yields no http tokens *)
   let broken = "```http alias=a\nget lowercase\n```\n" in
   check "broken request line yields no method token"

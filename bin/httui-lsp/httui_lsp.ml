@@ -151,6 +151,9 @@ let compute_legend ~announced_types ~announced_modifiers =
       pick "httui.sql_number" "number";
       pick "httui.sql_comment" "comment";
     ]
+    (* standard types of the kinds that have no httui.* name: comments,
+       JSON and query-line tokens *)
+    @ [ "comment"; "keyword"; "number"; "operator"; "property"; "string" ]
   in
   legend_types := List.sort_uniq compare names;
   legend_modifiers :=
@@ -191,6 +194,16 @@ let type_index (kind : Httui_lang.Semantic_tokens.kind) =
         if mem "httui.sql_number" then "httui.sql_number" else "number"
     | Httui_lang.Semantic_tokens.Sql_comment ->
         if mem "httui.sql_comment" then "httui.sql_comment" else "comment"
+    | Httui_lang.Semantic_tokens.Comment -> "comment"
+    | Httui_lang.Semantic_tokens.Punctuation -> "operator"
+    | Httui_lang.Semantic_tokens.Json_key | Httui_lang.Semantic_tokens.Query_key
+      ->
+        "property"
+    | Httui_lang.Semantic_tokens.Json_string
+    | Httui_lang.Semantic_tokens.Query_value ->
+        "string"
+    | Httui_lang.Semantic_tokens.Json_number -> "number"
+    | Httui_lang.Semantic_tokens.Json_literal -> "keyword"
   in
   let rec idx i = function
     | [] -> 0

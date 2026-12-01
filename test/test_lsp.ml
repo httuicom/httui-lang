@@ -161,6 +161,7 @@ let () =
              `String "comment";
              `String "keyword";
              `String "number";
+             `String "operator";
              `String "parameter";
              `String "property";
              `String "string";
@@ -494,15 +495,16 @@ let () =
     | Some (`List l) -> List.map (function `Int i -> i | _ -> -1) l
     | _ -> []
   in
-  (* legend (sorted, after SQL kinds joined the fallbacks): comment=0,
-     httui.alias=1, httui.env_var=2, httui.ref_path=3, keyword=4, number=5,
-     parameter=6, property=7, string=8, variable=9. Opening fence of req1 on
-     line 2: lang [http] at char 3 (keyword=4), info [alias=] at char 8
-     (parameter=6), declaration [req1] at char 14 (httui.alias=1, declaration
-     bit), then [GET] on line 3 (keyword=4). *)
+  (* legend (sorted, after SQL kinds and the operator type joined the
+     fallbacks): comment=0, httui.alias=1, httui.env_var=2, httui.ref_path=3,
+     keyword=4, number=5, operator=6, parameter=7, property=8, string=9,
+     variable=10. Opening fence of req1 on line 2: lang [http] at char 3
+     (keyword=4), info [alias=] at char 8 (parameter=7), declaration [req1] at
+     char 14 (httui.alias=1, declaration bit), then [GET] on line 3
+     (keyword=4). *)
   check "tokens start with fence lang, info, alias decl, method"
     (match data2 with
-    | 2 :: 3 :: 4 :: 4 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 6
+    | 2 :: 3 :: 4 :: 4 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 7
       :: 0 (* alias= -> fence info *) :: 0 :: 6 :: 4 :: 1
       :: 1 (* req1 -> alias declaration *) :: 1 :: 0 :: 3 :: 4
       :: 0 (* GET -> method *) :: _ ->
@@ -1312,6 +1314,64 @@ let () =
         | Some (`String m) -> contains m "Unknown variable 'NOPE'"
         | _ -> false)
     | _ -> false);
+
+  (* --- JSON bodies, query lines and comments carry semantic tokens, on
+     standard types (this client announced none) --- *)
+  let tok_text =
+    "```http alias=j\n\
+     POST /x\n\
+     &size=10\n\
+     # note\n\n\
+     {\"k\": 1, \"b\": true}\n\
+     ```\n"
+  in
+  let _ = open_doc "tokens.md" tok_text in
+  send_to c3
+    (req 110 "textDocument/semanticTokens/full"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", `Assoc [ ("uri", `String (doc_uri "tokens.md")) ]);
+            ]));
+  let legend =
+    [|
+      "comment";
+      "keyword";
+      "number";
+      "operator";
+      "parameter";
+      "property";
+      "string";
+      "variable";
+    |]
+  in
+  (* decode the delta stream into (line, char, length, type) *)
+  let decoded =
+    match
+      Option.bind (member "result" (recv_result c3 110)) (member "data")
+    with
+    | Some (`List l) ->
+        let ints = List.map (function `Int i -> i | _ -> -1) l in
+        let rec go line ch = function
+          | dl :: dc :: len :: ty :: _mods :: rest ->
+              let line = line + dl in
+              let ch = if dl = 0 then ch + dc else dc in
+              (line, ch, len, legend.(ty)) :: go line ch rest
+          | _ -> []
+        in
+        go 0 0 ints
+    | _ -> []
+  in
+  check "a query line's key is a property and its value a string"
+    (List.mem (2, 1, 4, "property") decoded
+    && List.mem (2, 6, 2, "string") decoded
+    && List.mem (2, 0, 1, "operator") decoded);
+  check "a # line is a comment" (List.mem (3, 0, 6, "comment") decoded);
+  check "a JSON body is highlighted"
+    (List.mem (5, 1, 3, "property") decoded
+    && List.mem (5, 6, 1, "number") decoded
+    && List.mem (5, 14, 4, "keyword") decoded
+    && List.mem (5, 0, 1, "operator") decoded);
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
