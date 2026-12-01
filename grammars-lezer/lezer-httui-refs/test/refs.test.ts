@@ -75,6 +75,57 @@ describe("lezer-httui-refs", () => {
     });
   });
 
+  describe("refs to another note", () => {
+    /** The text each NotePath node spans. */
+    function notePaths(input: string): string[] {
+      const out: string[] = [];
+      parser.parse(input).iterate({
+        enter(node) {
+          if (node.name === "NotePath")
+            out.push(input.slice(node.from, node.to));
+        },
+      });
+      return out;
+    }
+
+    it("parses a note path with folders as one token", () => {
+      const input = "{{notes/api/auth.md/login.response.body.token}}";
+      expect(notePaths(input)).toEqual(["notes/api/auth.md/"]);
+      const names = nodeNames(input);
+      expect(names).not.toContain("⚠");
+      expect(names.filter((n) => n === "PathSegment").length).toBe(3);
+    });
+
+    it("parses a note at the vault root", () => {
+      expect(notePaths("{{auth.md/login.response.status}}")).toEqual([
+        "auth.md/",
+      ]);
+    });
+
+    it("parses a note path without a dot path", () => {
+      const names = nodeNames("see {{auth.md/login}} here");
+      expect(names).toContain("NotePath");
+      expect(names).not.toContain("DotPath");
+      expect(names).not.toContain("⚠");
+    });
+
+    it("splits at the last .md/", () => {
+      expect(notePaths("{{old.md/a.md/req.response}}")).toEqual([
+        "old.md/a.md/",
+      ]);
+    });
+
+    it("keeps a field named md a plain ref", () => {
+      const names = nodeNames("{{req.response.md}}");
+      expect(names).not.toContain("NotePath");
+      expect(names.filter((n) => n === "PathSegment").length).toBe(2);
+    });
+
+    it("never gives $prev a note path", () => {
+      expect(nodeNames("{{a.md/$prev.body}}")).toContain("⚠");
+    });
+  });
+
   describe("text + refs interaction", () => {
     it("parses surrounding text", () => {
       const names = nodeNames("hello {{req1}} world");

@@ -19,11 +19,12 @@ grammar.
 | Array index | `{{req1.body.users[0]}}` |
 | Nested index path | `{{req1.body.users[0].id}}` |
 | Env var (uppercase, no dot) | `{{API_TOKEN}}` |
+| Positional alias | `{{$prev.body.id}}` |
+| Block of another note | `{{notes/api/auth.md/login.response.body}}` |
 
 ### Deferred to future versions
 
 - Pipeline syntax `{{alias \| filter}}` — v2.0+
-- Cross-document refs `[[note]]#alias.path` — v2.x
 
 ## Token kinds emitted
 
@@ -35,6 +36,8 @@ canonical vocabulary. This grammar maps to:
 - `httui.alias` — identifier in alias position (disambiguation in the
   consumer; the grammar emits raw `Identifier` tokens)
 - `number` — array indices
+- `httui.note` — the vault-relative note path of a ref to another note
+  (`NotePath`, trailing `/` included)
 
 Refinement (alias vs env var vs path segment) happens during the semantic
 walk in the OCaml LSP server, not in this lexical grammar.

@@ -3,16 +3,30 @@
    the block's position). ERROR/MISSING subtrees are skipped: while the
    user types, half-written refs must not produce false diagnostics. *)
 
+type note_ref = {
+  note_path : string;
+      (** vault-relative path of the other note, without the trailing [/]
+          ([notes/api/auth.md] in [{{notes/api/auth.md/login.response}}]) *)
+  note_start : int;  (** doc-absolute byte range of [note_path] *)
+  note_stop : int;
+}
+
 type occurrence = {
-  name : string;  (** first identifier ([req1] in [{{req1.body.id}}]) *)
+  name : string;
+      (** alias ([req1] in [{{req1.body.id}}], [login] in
+          [{{auth.md/login.response}}]) *)
   has_path : bool;  (** a dot path follows the first identifier *)
   name_start : int;  (** doc-absolute byte range of [name] *)
   name_stop : int;
   ref_start : int;  (** doc-absolute byte range of the whole ref *)
   ref_stop : int;
   text : string;  (** ref body text ([req1.body.id]) *)
+  local_text : string;
+      (** [text] from the alias on: equal to [text] unless the ref names another
+          note ([login.response] in [{{auth.md/login.response}}]) *)
   path_segments : (int * int) list;
       (** doc-absolute ranges of path identifiers ([body], [id]) *)
+  note : note_ref option;  (** [Some] when the ref names another note *)
 }
 
 let named_children node =
@@ -60,6 +74,19 @@ let rec collect_refs node ~content ~base acc =
                         |> List.map (fun id ->
                             (base + start_byte id, base + end_byte id)))
               in
+              (* the note_path token carries its trailing [/] *)
+              let note =
+                List.find_opt
+                  (fun c -> kind c = "note_path")
+                  (named_children body)
+                |> Option.map (fun n ->
+                    let s = start_byte n and e = end_byte n - 1 in
+                    {
+                      note_path = String.sub content s (e - s);
+                      note_start = base + s;
+                      note_stop = base + e;
+                    })
+              in
               let occ =
                 {
                   name =
@@ -73,7 +100,11 @@ let rec collect_refs node ~content ~base acc =
                   text =
                     String.sub content (start_byte body)
                       (end_byte body - start_byte body);
+                  local_text =
+                    String.sub content (start_byte ident)
+                      (end_byte body - start_byte ident);
                   path_segments;
+                  note;
                 }
               in
               occ :: acc)
