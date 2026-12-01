@@ -17,6 +17,18 @@ let rec type_name = function
   | Array_ (Some el) -> "array<" ^ type_name el ^ ">"
   | Object_ _ -> "object"
 
+(* Skeleton of a concrete value, the same one the executor writes on a
+   successful run: for results stored without a shape (runs older than the
+   shape cache, failed shell runs). *)
+let rec of_value : Json_value.t -> t = function
+  | Json_value.Null -> Scalar "null"
+  | Bool _ -> Scalar "boolean"
+  | Number _ -> Scalar "number"
+  | String _ -> Scalar "string"
+  | Array_ [] -> Array_ None
+  | Array_ (x :: _) -> Array_ (Some (of_value x))
+  | Object_ fields -> Object_ (List.map (fun (k, v) -> (k, of_value v)) fields)
+
 (* Named refs navigate from an envelope holding the response and the
    execution status, not from the response value itself. *)
 let envelope response =

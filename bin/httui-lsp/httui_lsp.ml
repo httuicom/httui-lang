@@ -79,12 +79,20 @@ let shapes_for_uri uri =
   Schema_store.shapes_for ~file_path:(T.DocumentUri.to_path uri)
 
 let values_for_uri uri =
-  Result_store.values_for ~file_path:(T.DocumentUri.to_path uri)
+  Result_store.values_for ~file_path:(T.DocumentUri.to_path uri) ()
 
 let publish_diagnostics uri text =
   let blocks = Httui_lang.Fence_scanner.scan text in
+  let shapes = shapes_for_uri uri in
+  (* values only stand in for a missing shape here: reading bodies the
+     shapes already cover would cost every keystroke for nothing *)
+  let values =
+    Result_store.values_for ~skip:(List.map fst shapes)
+      ~file_path:(T.DocumentUri.to_path uri)
+      ()
+  in
   let diagnostics =
-    Httui_lang.Analyze.diagnostics ~shapes:(shapes_for_uri uri)
+    Httui_lang.Analyze.diagnostics ~shapes ~values
       ~sql_tables_for:(fun connection_id ->
         Sql_schema_store.tables_for ~connection_id)
       blocks
@@ -327,6 +335,7 @@ let on_completion (r : Jsonrpc.Request.t) =
             (Env_store.keys_for
                ~file_path:(T.DocumentUri.to_path p.textDocument.uri))
           ~shapes:(shapes_for_uri p.textDocument.uri)
+          ~values:(values_for_uri p.textDocument.uri)
           text blocks ~offset
         |> List.map (fun (it : Httui_lang.Analyze.completion_item) ->
             match it.field_type with

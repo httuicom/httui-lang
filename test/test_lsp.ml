@@ -1086,7 +1086,6 @@ let () =
     | Some (`String v) -> v
     | _ -> ""
   in
-  let _ = at in
 
   (* --- value previews keep UTF-8 text --- *)
   db_exec
@@ -1176,6 +1175,44 @@ let () =
   check "a row of another file with the same name does not leak"
     ((not (List.exists (fun m -> contains m "'leak.") messages))
     && List.length messages = 2);
+
+  (* --- results without a shape: runs stored before shapes existed and
+     failed shell runs still type, hover and complete --- *)
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('noshape.md', 'h1', 'legacy', 'success', \
+     '{\"body\":{\"id\":7}}'), ('noshape.md', 'h2', 'sh', 'error', \
+     '{\"stdout\":\"\",\"stderr\":\"boom\",\"exit_code\":1}')";
+  let noshape_diags =
+    open_doc "noshape.md"
+      "```http alias=legacy\n\
+       GET /u\n\
+       ```\n\n\
+       ```shell alias=sh\n\
+       false\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET \
+       /{{legacy.response.body.id}}/{{sh.stderr}}/{{legacy.response.body.nme}}\n\
+       GET /{{legacy.response.body.\n\
+       ```\n"
+  in
+  check "a result without a shape still flags a missing field"
+    (match noshape_diags with
+    | [ d ] -> (
+        match member "message" d with
+        | Some (`String m) -> contains m "'nme'"
+        | _ -> false)
+    | _ -> false);
+  let legacy_hover = hover_text "noshape.md" 102 9 29 in
+  check "a result without a shape hovers with its type and value"
+    (contains legacy_hover "`number`" && contains legacy_hover "last value: `7`");
+  check "a failed shell run hovers with its output"
+    (contains (hover_text "noshape.md" 103 9 43) "`\"boom\"`");
+  check "a result without a shape completes its fields"
+    (match at "noshape.md" 104 "textDocument/completion" 10 29 with
+    | Some (`List [ item ]) -> member "label" item = Some (`String "id")
+    | _ -> false);
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in

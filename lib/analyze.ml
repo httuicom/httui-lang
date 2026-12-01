@@ -90,19 +90,22 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
     }
 
 (* typed resolvers for a ref head, when its declaration has an inferred
-   shape; [None] keeps the ref untyped (no field-level findings) *)
+   shape — the stored one, else one inferred from the stored value; [None]
+   keeps the ref untyped (no field-level findings) *)
 let typed_ctx ~shapes ~values ~blocks ~index ~scope name =
   match decl_of ~blocks ~index ~scope name with
   | None -> None
   | Some (decl : Block.t) ->
       let key = if name = prev_name then decl.alias else Some name in
-      Option.bind
-        (Option.bind key (fun a -> List.assoc_opt a shapes))
-        (fun shape ->
-          Some
-            (ctx_of_shape ~decl ~is_prev:(name = prev_name)
-               ~value_src:(Option.bind key (fun a -> List.assoc_opt a values))
-               shape))
+      let value_src = Option.bind key (fun a -> List.assoc_opt a values) in
+      let shape =
+        match Option.bind key (fun a -> List.assoc_opt a shapes) with
+        | Some shape -> Some shape
+        | None -> Option.map (fun (v, _status) -> Shape.of_value v) value_src
+      in
+      Option.map
+        (ctx_of_shape ~decl ~is_prev:(name = prev_name) ~value_src)
+        shape
 
 (* path segment texts paired with their doc-absolute ranges *)
 let segments_of (b : Block.t) (r : Refs.occurrence) =
@@ -231,7 +234,8 @@ let sql_ref_diagnostics ~tables ~resolve_type (b : Block.t) =
                 }
           | _ -> None))
 
-let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
+let diagnostics ?(shapes = []) ?(values = []) ?(sql_tables_for = fun _ -> [])
+    blocks =
   List.concat
     (List.mapi
        (fun i (b : Block.t) ->
@@ -243,8 +247,8 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
              |> List.filter_map (fun (r : Refs.occurrence) ->
                  let typo_check () =
                    Option.bind
-                     (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope
-                        r.name) (fun ctx ->
+                     (typed_ctx ~shapes ~values ~blocks ~index:i ~scope r.name)
+                     (fun ctx ->
                        field_diagnostic ~resolve:ctx.resolve r (segments_of b r))
                  in
                  if r.name = prev_name then
@@ -279,8 +283,8 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
              | Some connection_id ->
                  let resolve_type (r : Refs.occurrence) =
                    Option.bind
-                     (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope
-                        r.name) (fun ctx ->
+                     (typed_ctx ~shapes ~values ~blocks ~index:i ~scope r.name)
+                     (fun ctx ->
                        match ctx.resolve (List.map fst (segments_of b r)) with
                        | Found shape ->
                            Some
@@ -640,7 +644,8 @@ let shell_fallback_ctx ~blocks ~index ~scope name =
    between). Without a dot it offers the aliases in scope plus the
    environment variable names supplied by the caller; after a dot it
    offers the fields of the alias's inferred shape. *)
-let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
+let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
+    ~offset =
   match executable_block_at blocks ~offset with
   | None -> []
   | Some (i, _) -> (
@@ -653,7 +658,7 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
           | Some (alias, segments) -> (
               match
                 match
-                  typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope alias
+                  typed_ctx ~shapes ~values ~blocks ~index:i ~scope alias
                 with
                 | Some ctx -> Some ctx
                 | None -> shell_fallback_ctx ~blocks ~index:i ~scope alias

@@ -689,6 +689,43 @@ let () =
     | Some h -> has_sub h.markdown "last value: `7`"
     | None -> false);
 
+  (* a result stored without a shape (older runs, failed shell runs) types
+     its refs through a skeleton inferred from the value *)
+  check "a value's skeleton matches the executor's shape"
+    (S.of_value resp_v
+    = S.Object_
+        [
+          ( "body",
+            S.Object_
+              [
+                ("id", S.Scalar "number");
+                ("tags", S.Array_ (Some (S.Scalar "string")));
+              ] );
+        ]);
+  check "an empty array value has no sampled element"
+    (S.of_value (V.Array_ []) = S.Array_ None);
+  check "hover types a ref from the value when no shape was stored"
+    (match
+       Httui_lang.Analyze.hover_at ~values:vals typed_blocks
+         ~offset:(find_sub "id}}&b")
+     with
+    | Some h -> has_sub h.markdown "`number`" && has_sub h.markdown "`7`"
+    | None -> false);
+  check "diagnostics fall back to the value's skeleton"
+    (match Httui_lang.Analyze.diagnostics ~values:vals typed_blocks with
+    | [ d ] -> String.sub typed_doc d.start_ (d.stop_ - d.start_) = "nme"
+    | _ -> false);
+  check "completion falls back to the value's skeleton"
+    (Httui_lang.Analyze.completion_at ~values:vals compl_doc compl_blocks
+       ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "id"; "tags" ]);
+  check "a stored shape wins over the value's skeleton"
+    (Httui_lang.Analyze.completion_at ~shapes ~values:vals compl_doc
+       compl_blocks ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "id"; "name"; "items"; "empty" ]);
+
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
   let p = Httui_lang.Doc_position.of_offset mdoc 5 in
