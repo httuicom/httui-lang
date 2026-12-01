@@ -1020,6 +1020,94 @@ let () =
   check "env hover never shows a secret's value"
     (contains secret "secret" && not (contains secret "keychain"));
 
+  (* --- helpers for the documents below: open a vault doc, hover and
+     complete in it --- *)
+  let doc_uri name =
+    String.sub vault_uri 0 (String.length vault_uri - String.length "t.md")
+    ^ name
+  in
+  let open_doc ?(version = 1) name text =
+    send_to c3
+      (notif
+         (if version = 1 then "textDocument/didOpen"
+          else "textDocument/didChange")
+         ~params:
+           (`Assoc
+              (if version = 1 then
+                 [
+                   ( "textDocument",
+                     `Assoc
+                       [
+                         ("uri", `String (doc_uri name));
+                         ("languageId", `String "markdown");
+                         ("version", `Int 1);
+                         ("text", `String text);
+                       ] );
+                 ]
+               else
+                 [
+                   ( "textDocument",
+                     `Assoc
+                       [
+                         ("uri", `String (doc_uri name));
+                         ("version", `Int version);
+                       ] );
+                   ( "contentChanges",
+                     `List [ `Assoc [ ("text", `String text) ] ] );
+                 ])));
+    (* the publishDiagnostics answer *)
+    match
+      Option.bind (member "params" (recv_from c3)) (member "diagnostics")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  let at name id method_ line character =
+    send_to c3
+      (req id method_
+         ~params:
+           (`Assoc
+              [
+                ("textDocument", `Assoc [ ("uri", `String (doc_uri name)) ]);
+                ( "position",
+                  `Assoc [ ("line", `Int line); ("character", `Int character) ]
+                );
+              ]));
+    member "result" (recv_result c3 id)
+  in
+  let hover_text name id line character =
+    match
+      Option.bind
+        (Option.bind
+           (at name id "textDocument/hover" line character)
+           (member "contents"))
+        (member "value")
+    with
+    | Some (`String v) -> v
+    | _ -> ""
+  in
+  let _ = at in
+
+  (* --- value previews keep UTF-8 text --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('utf.md', 'who', \
+     '{\"body\":{\"name\":\"string\"}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('utf.md', 'h', 'who', 'success', \
+     '{\"body\":{\"name\":\"Jos\xc3\xa9\"}}')";
+  let _ =
+    open_doc "utf.md"
+      "```http alias=who\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{who.response.body.name}}\n\
+       ```\n"
+  in
+  check "hover shows a non-ASCII value as text"
+    (contains (hover_text "utf.md" 100 5 27) "`\"Jos\xc3\xa9\"`");
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

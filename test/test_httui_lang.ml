@@ -646,6 +646,13 @@ let () =
   check "preview truncates long values"
     ( V.preview ~max_len:10 (V.String "0123456789012345xyz") |> fun s ->
       String.length s <= 16 && has_sub s "\xe2\x80\xa6" );
+  check "preview keeps UTF-8 text as is"
+    (V.preview (V.String "Jos\xc3\xa9") = "\"Jos\xc3\xa9\"");
+  check "preview escapes only quotes, backslashes and control characters"
+    (V.preview (V.String "a\"b\\c\nd") = "\"a\\\"b\\\\c\\nd\"");
+  check "preview truncation never splits a UTF-8 sequence"
+    (V.preview ~max_len:4 (V.String "\xc3\xa9\xc3\xa9\xc3\xa9")
+    = "\"\xc3\xa9\xe2\x80\xa6");
   check "db view value reads the first-row column"
     (V.resolve_prev
        ~response:
