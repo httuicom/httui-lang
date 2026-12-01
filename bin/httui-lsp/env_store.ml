@@ -1,10 +1,11 @@
-(* Environment variable NAMES from the vault's file-backed env store.
+(* Environment variables from the vault's file-backed env store.
    Source of truth is [<vault>/envs/<name>.toml] ([vars] + [secrets]
    sections); the active env per vault lives in the per-machine
-   user.toml. Only names leave this module — and [secrets] values in
-   env files are keychain references by contract, so secret material is
-   not even on disk here. Read per request: the files are tiny and the
-   active env can change while the server runs. *)
+   user.toml. Names of both sections leave this module, values only for
+   [vars]: [secrets] values in env files are keychain references by
+   contract, so secret material is not even on disk here. Read per
+   request: the files are tiny and the active env can change while the
+   server runs. *)
 
 let ( / ) = Filename.concat
 
@@ -147,3 +148,34 @@ let keys_for ~file_path =
                  | _ -> (k, s) :: acc)
                []
           |> List.rev)
+
+(* literal [vars] values of one env file; non-string values are skipped *)
+let vars_of_file path =
+  match Option.bind (table_of_file path) (sub_table "vars") with
+  | None -> []
+  | Some s ->
+      Toml.Types.Table.fold
+        (fun k v acc ->
+          match v with
+          | Toml.Types.TString value ->
+              (Toml.Types.Table.Key.to_string k, value) :: acc
+          | _ -> acc)
+        s []
+
+(** The document's active environment name and the literal values of its [vars]
+    ([.local.toml] wins over the shared file); [(None, [])] when the doc is
+    outside a vault or no env is active. [secrets] never appear. *)
+let vars_for ~file_path =
+  let file_path = strip_drive_slash file_path in
+  match find_vault_root (Filename.dirname file_path) with
+  | None -> (None, [])
+  | Some root -> (
+      match active_env_for ~vault_root:root with
+      | None -> (None, [])
+      | Some env ->
+          let local = vars_of_file (root / "envs" / (env ^ ".local.toml")) in
+          let shared =
+            vars_of_file (root / "envs" / (env ^ ".toml"))
+            |> List.filter (fun (k, _) -> not (List.mem_assoc k local))
+          in
+          (Some env, local @ shared))

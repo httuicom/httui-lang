@@ -460,9 +460,27 @@ let segment_hover ~resolve ~value_of (r : Refs.occurrence) segs ~offset =
             }
       | Not_object _ | Opaque -> None)
 
+(* One line, bounded: an env value can hold a whole JSON document. The cut
+   backs off to a UTF-8 boundary so the preview stays valid text. *)
+let env_value_preview ?(max_len = 80) v =
+  let line, cut =
+    match String.index_opt v '\n' with
+    | Some i -> (String.sub v 0 i, true)
+    | None -> (v, false)
+  in
+  if String.length line <= max_len then if cut then line ^ " …" else line
+  else
+    let rec back i =
+      if i > 0 && Char.code line.[i] land 0xC0 = 0x80 then back (i - 1) else i
+    in
+    String.sub line 0 (back max_len) ^ "…"
+
 (* [env_keys] comes from the caller (the IO shell reads names +
-   [is_secret] from storage; values never reach this layer). *)
-let hover_at ?(env_keys = []) ?(shapes = []) ?(values = []) blocks ~offset =
+   [is_secret] from storage). [env_values] holds the literal values of the
+   active env's non-secret vars and [env_name] that env's name; secret
+   values never reach this layer. *)
+let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
+    ?(values = []) blocks ~offset =
   match executable_block_at blocks ~offset with
   | None -> None
   | Some (i, b) ->
@@ -526,12 +544,25 @@ let hover_at ?(env_keys = []) ?(shapes = []) ?(values = []) blocks ~offset =
                       "**%s** — unknown block alias (no block above declares \
                        it)"
                       r.name
-                | false, None, Some is_secret ->
-                    Printf.sprintf
-                      "**%s** — environment variable in the active \
-                       environment%s"
-                      r.name
-                      (if is_secret then " (secret — value never shown)" else "")
+                | false, None, Some is_secret -> (
+                    let source =
+                      match env_name with
+                      | Some env -> Printf.sprintf "from `%s`" env
+                      | None -> "in the active environment"
+                    in
+                    match (is_secret, List.assoc_opt r.name env_values) with
+                    | true, _ ->
+                        Printf.sprintf
+                          "**%s** — secret environment variable %s (value \
+                           never shown)"
+                          r.name source
+                    | false, Some v ->
+                        Printf.sprintf
+                          "**%s** — environment variable %s\n\nvalue: `%s`"
+                          r.name source (env_value_preview v)
+                    | false, None ->
+                        Printf.sprintf "**%s** — environment variable %s" r.name
+                          source)
                 | false, None, None ->
                     Printf.sprintf
                       "**%s** — environment variable or block alias (resolved \
