@@ -79,12 +79,21 @@ let shapes_for_uri uri =
   Schema_store.shapes_for ~file_path:(T.DocumentUri.to_path uri)
 
 let values_for_uri uri =
-  Result_store.values_for ~file_path:(T.DocumentUri.to_path uri)
+  Result_store.values_for ~file_path:(T.DocumentUri.to_path uri) ()
 
 let publish_diagnostics uri text =
   let blocks = Httui_lang.Fence_scanner.scan text in
+  let shapes = shapes_for_uri uri in
+  (* values only stand in for a missing shape here: reading bodies the
+     shapes already cover would cost every keystroke for nothing *)
+  let values =
+    Result_store.values_for ~skip:(List.map fst shapes)
+      ~file_path:(T.DocumentUri.to_path uri)
+      ()
+  in
   let diagnostics =
-    Httui_lang.Analyze.diagnostics ~shapes:(shapes_for_uri uri)
+    Httui_lang.Analyze.diagnostics ~shapes ~values
+      ~env_keys:(Env_store.keys_for ~file_path:(T.DocumentUri.to_path uri))
       ~sql_tables_for:(fun connection_id ->
         Sql_schema_store.tables_for ~connection_id)
       blocks
@@ -142,6 +151,16 @@ let compute_legend ~announced_types ~announced_modifiers =
       pick "httui.sql_number" "number";
       pick "httui.sql_comment" "comment";
     ]
+    (* comments, JSON and query-line tokens: standard types, plus the
+       spec's [boolean] and [punctuation] where the client renders them *)
+    @ [
+        "comment";
+        "number";
+        "property";
+        "string";
+        pick "boolean" "keyword";
+        pick "punctuation" "operator";
+      ]
   in
   legend_types := List.sort_uniq compare names;
   legend_modifiers :=
@@ -182,6 +201,18 @@ let type_index (kind : Httui_lang.Semantic_tokens.kind) =
         if mem "httui.sql_number" then "httui.sql_number" else "number"
     | Httui_lang.Semantic_tokens.Sql_comment ->
         if mem "httui.sql_comment" then "httui.sql_comment" else "comment"
+    | Httui_lang.Semantic_tokens.Comment -> "comment"
+    | Httui_lang.Semantic_tokens.Punctuation ->
+        if mem "punctuation" then "punctuation" else "operator"
+    | Httui_lang.Semantic_tokens.Json_key | Httui_lang.Semantic_tokens.Query_key
+      ->
+        "property"
+    | Httui_lang.Semantic_tokens.Json_string
+    | Httui_lang.Semantic_tokens.Query_value ->
+        "string"
+    | Httui_lang.Semantic_tokens.Json_number -> "number"
+    | Httui_lang.Semantic_tokens.Json_literal ->
+        if mem "boolean" then "boolean" else "keyword"
   in
   let rec idx i = function
     | [] -> 0
@@ -213,6 +244,18 @@ let on_initialize (r : Jsonrpc.Request.t) =
          | None -> compute_legend ~announced_types:[] ~announced_modifiers:[])
      | None -> compute_legend ~announced_types:[] ~announced_modifiers:[]
    with _ -> compute_legend ~announced_types:[] ~announced_modifiers:[]);
+  (try
+     let p = T.InitializeParams.t_of_yojson (params_json r.params) in
+     let folder =
+       match p.workspaceFolders with
+       | Some (Some (f :: _)) -> Some f.uri
+       | _ -> None
+     in
+     match (p.rootUri, folder) with
+     | Some uri, _ | None, Some uri ->
+         Vault.set_client_root (Some (T.DocumentUri.to_path uri))
+     | None, None -> Vault.set_client_root None
+   with _ -> Vault.set_client_root None);
   let capabilities =
     T.ServerCapabilities.create
       ~textDocumentSync:
@@ -253,7 +296,7 @@ let on_hover (r : Jsonrpc.Request.t) =
       let file_path = T.DocumentUri.to_path p.textDocument.uri in
       let env_name, env_values = Env_store.vars_for ~file_path in
       match
-        Httui_lang.Analyze.hover_at
+        Httui_lang.Analyze.hover_at ~doc:text
           ~env_keys:(Env_store.keys_for ~file_path)
           ?env_name ~env_values
           ~shapes:(shapes_for_uri p.textDocument.uri)
@@ -315,12 +358,16 @@ let on_completion (r : Jsonrpc.Request.t) =
             (Env_store.keys_for
                ~file_path:(T.DocumentUri.to_path p.textDocument.uri))
           ~shapes:(shapes_for_uri p.textDocument.uri)
+          ~values:(values_for_uri p.textDocument.uri)
           text blocks ~offset
         |> List.map (fun (it : Httui_lang.Analyze.completion_item) ->
             match it.field_type with
             | Some type_ ->
+                (* the last value says more than its type, when stored *)
                 T.CompletionItem.create ~label:it.label
-                  ~kind:T.CompletionItemKind.Field ~detail:type_ ()
+                  ~kind:T.CompletionItemKind.Field
+                  ~detail:(Option.value it.value_hint ~default:type_)
+                  ?sortText:it.sort_text ()
             | None ->
                 if it.is_env then
                   T.CompletionItem.create ~label:it.label
@@ -333,9 +380,11 @@ let on_completion (r : Jsonrpc.Request.t) =
                   T.CompletionItem.create ~label:it.label
                     ~kind:T.CompletionItemKind.Variable
                     ~detail:
-                      (match it.block_lang with
-                      | Some lang -> "block alias · " ^ lang
-                      | None -> "block alias")
+                      (String.concat " · "
+                         ([ "block alias" ]
+                         @ Option.to_list it.block_lang
+                         @ [ (if it.has_result then "cached" else "no result") ]
+                         ))
                     ())
       in
       (* Outside a `{{ref}}`, a db block offers schema-aware SQL completion. *)
@@ -469,7 +518,7 @@ let on_definition (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       | Some { decl_range = Some (s, e); _ } ->
           let loc =
             location_of_range text p.textDocument.uri ~start:s ~stop:e
@@ -482,7 +531,7 @@ let on_references (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       | None -> respond r.id `Null
       | Some sym ->
           let ranges =
@@ -503,7 +552,7 @@ let on_rename (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       (* positional [$prev] has no name to rewrite *)
       | Some { decl_range = Some (ds, de); ref_ranges; alias }
         when alias <> Httui_lang.Analyze.prev_name ->

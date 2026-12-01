@@ -18,12 +18,22 @@ type kind =
   | Sql_string
   | Sql_number
   | Sql_comment
+  | Comment  (** [#] lines of http and shell blocks *)
+  | Punctuation  (** JSON structure; the [?], [&] and [=] of query lines *)
+  | Json_key
+  | Json_string
+  | Json_number
+  | Json_literal  (** [true], [false], [null] *)
+  | Query_key  (** key of a [?k=v] / [&k=v] continuation line *)
+  | Query_value
 
 type t = {
   t_start : int;  (** doc-absolute byte range *)
   t_stop : int;
   kind : kind;
-  unresolved : bool;  (** ref with path whose alias is not in scope *)
+  unresolved : bool;
+      (** ref with path whose alias is not in scope, or a bare key that is
+          neither an alias in scope nor a variable of the active environment *)
   declaration : bool;  (** [alias=...] declaration site in the info string *)
   secret : bool;  (** env var whose value is keychain-backed (is_secret) *)
 }
@@ -86,6 +96,14 @@ let http_tokens (b : Block.t) ~ref_spans =
         | Http.Method -> Http_method
         | Http.Header_name -> Http_header_name
         | Http.Header_value -> Http_header_value
+        | Http.Query_key -> Query_key
+        | Http.Query_value -> Query_value
+        | Http.Punctuation -> Punctuation
+        | Http.Comment -> Comment
+        | Http.Json_key -> Json_key
+        | Http.Json_string -> Json_string
+        | Http.Json_number -> Json_number
+        | Http.Json_literal -> Json_literal
       in
       subtract_holes ~s:tok.start_ ~e:tok.stop_ ref_spans
       |> List.map (fun (s, e) -> plain ~start_:s ~stop_:e kind))
@@ -127,10 +145,42 @@ let sql_tokens (b : Block.t) ~ref_spans =
       |> List.map (fun (s, e) -> plain ~start_:s ~stop_:e kind))
 
 (* Shell commands have no body grammar: a shell block carries its fence and
-   ref tokens only. *)
+   ref tokens plus its [#] comment lines (from the [#] to the end of the
+   line, refs carved out). *)
+let shell_tokens (b : Block.t) ~ref_spans =
+  let content = b.content in
+  let n = String.length content in
+  let rec lines start acc =
+    if start > n then List.rev acc
+    else
+      let eol =
+        match String.index_from_opt content start '\n' with
+        | Some i -> i
+        | None -> n
+      in
+      let rec first i =
+        if i < eol && (content.[i] = ' ' || content.[i] = '\t') then
+          first (i + 1)
+        else i
+      in
+      let h = first start in
+      let acc =
+        if h < eol && content.[h] = '#' then
+          List.rev_append
+            (subtract_holes ~s:(b.content_offset + h)
+               ~e:(b.content_offset + eol) ref_spans
+            |> List.map (fun (s, e) -> plain ~start_:s ~stop_:e Comment))
+            acc
+        else acc
+      in
+      lines (eol + 1) acc
+  in
+  lines 0 []
+
 let body_tokens (b : Block.t) ~ref_spans =
   if b.Block.lang = "http" then http_tokens b ~ref_spans
   else if Block.is_db b then sql_tokens b ~ref_spans
+  else if Block.is_shell b then shell_tokens b ~ref_spans
   else []
 
 let of_blocks ?(env_keys = []) blocks =
@@ -177,7 +227,9 @@ let of_blocks ?(env_keys = []) blocks =
                    t_start = r.name_start;
                    t_stop = r.name_stop;
                    kind = name_kind;
-                   unresolved = (is_prev || r.has_path) && not known;
+                   unresolved =
+                     ((is_prev || r.has_path) && not known)
+                     || Analyze.unknown_variable ~env_keys ~scope r;
                    declaration = false;
                    secret =
                      name_kind = Env_var

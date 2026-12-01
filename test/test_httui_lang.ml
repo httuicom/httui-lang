@@ -61,6 +61,11 @@ let () =
     (conn "```db-postgres alias=q\nSELECT 1\n```\n" = None);
   check "a legacy non-dialect suffix is still a connection"
     (conn "```db-abc123\nSELECT 1\n```\n" = Some "abc123");
+  check "a legacy connection_id= names the connection"
+    (conn "```db-postgres alias=q connection_id=prod\nSELECT 1\n```\n"
+    = Some "prod");
+  check "connection= wins over a legacy connection_id="
+    (conn "```db connection_id=old connection=new\nSELECT 1\n```\n" = Some "new");
   check "only db blocks have a connection"
     (conn "```http connection=x\nGET /\n```\n" = None);
 
@@ -76,8 +81,15 @@ let () =
 
   (* --- diagnostics --- *)
   let diags = Httui_lang.Analyze.diagnostics blocks in
-  check "one diagnostic (ghost)" (List.length diags = 1);
-  (match diags with
+  (* [{{req1.body.id}}] skips the canonical [response] segment *)
+  let errors =
+    List.filter
+      (fun (d : Httui_lang.Analyze.diagnostic) ->
+        d.severity = Httui_lang.Analyze.Error)
+      diags
+  in
+  check "one error (ghost) and one warning (req1)" (List.length diags = 2);
+  (match errors with
   | [ d ] ->
       check "diagnostic targets ghost"
         (String.sub doc d.start_ (d.stop_ - d.start_) = "ghost");
@@ -117,13 +129,26 @@ let () =
       check "hover on unknown alias"
         (String.length h.markdown > 0 && String.sub doc h.h_start 2 = "{{")
   | None -> check "hover on unknown alias" false);
-  let req1_off = b2.content_offset + 35 in
-  (match Httui_lang.Analyze.hover_at blocks ~offset:req1_off with
+  let canonical_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.body.id}}\n\
+     ```\n"
+  in
+  (match
+     Httui_lang.Analyze.hover_at
+       (Httui_lang.Fence_scanner.scan canonical_doc)
+       ~offset:
+         (String.length
+            "```http alias=req1\nGET /u\n```\n\n```http alias=req2\nGET /{{r")
+   with
   | Some h ->
       check "hover on declared alias mentions line"
         (String.length h.markdown > 0
         &&
-        let needle = "line 3" in
+        let needle = "line 1" in
         let rec has i =
           i + String.length needle <= String.length h.markdown
           && (String.sub h.markdown i (String.length needle) = needle
@@ -214,6 +239,60 @@ let () =
     (let v = String.make 79 'x' ^ "\xc3\xb1tail" in
      Httui_lang.Analyze.env_value_preview v
      = String.make 79 'x' ^ "\xe2\x80\xa6");
+
+  (* a bare key that is neither an env var nor an alias in scope is
+     flagged only when an environment is active *)
+  let unk_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{BASE_URL}}/{{req1}}/{{GHOST}}/{{later}}\n\
+     ```\n\n\
+     ```http alias=later\n\
+     GET /v\n\
+     ```\n"
+  in
+  let unk_blocks = Httui_lang.Fence_scanner.scan unk_doc in
+  let unk_env = [ ("BASE_URL", false) ] in
+  let unk_text (d : Httui_lang.Analyze.diagnostic) =
+    String.sub unk_doc d.start_ (d.stop_ - d.start_)
+  in
+  check "unknown variables are warnings when an environment is active"
+    (match Httui_lang.Analyze.diagnostics ~env_keys:unk_env unk_blocks with
+    | [ a; b ] ->
+        unk_text a = "GHOST"
+        && unk_text b = "later"
+        && a.severity = Httui_lang.Analyze.Warning
+        && has a.message "Unknown variable 'GHOST'"
+    | _ -> false);
+  check "bare keys are not checked without an active environment"
+    (Httui_lang.Analyze.diagnostics unk_blocks = []);
+  let unresolved_names toks =
+    List.filter_map
+      (fun (t : Httui_lang.Semantic_tokens.t) ->
+        if t.unresolved then
+          Some (String.sub unk_doc t.t_start (t.t_stop - t.t_start))
+        else None)
+      toks
+  in
+  check "unknown variables paint as unresolved"
+    (unresolved_names
+       (Httui_lang.Semantic_tokens.of_blocks ~env_keys:unk_env unk_blocks)
+    = [ "GHOST"; "later" ]);
+  check "bare keys never paint as unresolved without an environment"
+    (unresolved_names (Httui_lang.Semantic_tokens.of_blocks unk_blocks) = []);
+  check "hover names an unknown variable"
+    (match
+       Httui_lang.Analyze.hover_at ~env_keys:unk_env ~env_name:"dev" unk_blocks
+         ~offset:
+           (let rec go i =
+              if String.sub unk_doc i 5 = "GHOST" then i else go (i + 1)
+            in
+            go 0)
+     with
+    | Some h -> has h.markdown "unknown variable" && has h.markdown "`dev`"
+    | None -> false);
 
   (* --- semantic tokens --- *)
   let toks = Httui_lang.Semantic_tokens.of_blocks blocks in
@@ -335,6 +414,80 @@ let () =
             | _ -> false)
           db_toks));
 
+  (* query continuation lines, [#] lines and JSON bodies *)
+  let body_doc =
+    "```http alias=a\n\
+     POST /x\n\
+     ?page=2&size={{N}}\n\
+     # a comment\n\
+     # ?off=1\n\
+     Content-Type: application/json\n\n\
+     {\"name\": \"ana\", \"n\": -3.5e2, \"ok\": true, \"x\": null, \"t\": \
+     \"{{T}}\"}\n\
+     ```\n"
+  in
+  let kinds_of doc =
+    Httui_lang.Semantic_tokens.of_blocks (Httui_lang.Fence_scanner.scan doc)
+    |> List.map (fun (t : Httui_lang.Semantic_tokens.t) ->
+        (String.sub doc t.t_start (t.t_stop - t.t_start), t.kind))
+  in
+  let body_kinds = kinds_of body_doc in
+  let module K = Httui_lang.Semantic_tokens in
+  let has_tok text kind = List.mem (text, kind) body_kinds in
+  check "a query line splits into keys, values and punctuation"
+    (has_tok "?" K.Punctuation && has_tok "page" K.Query_key
+   && has_tok "=" K.Punctuation && has_tok "2" K.Query_value
+   && has_tok "&" K.Punctuation && has_tok "size" K.Query_key);
+  check "a ref in a query value keeps its own tokens"
+    (has_tok "N" K.Env_var
+    && List.filter (fun (_, k) -> k = K.Query_value) body_kinds
+       = [ ("2", K.Query_value) ]);
+  check "comment and disabled lines are comments"
+    (has_tok "# a comment" K.Comment && has_tok "# ?off=1" K.Comment);
+  check "a JSON body has keys, strings, numbers, literals and punctuation"
+    (has_tok "\"name\"" K.Json_key
+    && has_tok "\"ana\"" K.Json_string
+    && has_tok "-3.5e2" K.Json_number
+    && has_tok "true" K.Json_literal
+    && has_tok "null" K.Json_literal
+    && has_tok "{" K.Punctuation && has_tok ":" K.Punctuation
+    && has_tok "," K.Punctuation);
+  check "a ref inside a JSON string is carved out of the string"
+    (has_tok "T" K.Env_var && not (has_tok "\"{{T}}\"" K.Json_string));
+  check "body tokens never overlap"
+    (let rec disjoint = function
+       | (a : K.t) :: (b :: _ as rest) -> a.t_stop <= b.t_start && disjoint rest
+       | _ -> true
+     in
+     disjoint
+       (Httui_lang.Semantic_tokens.of_blocks
+          (Httui_lang.Fence_scanner.scan body_doc)));
+  check "a non-JSON body gets no JSON tokens"
+    (kinds_of "```http\nPOST /x\n\nname=ana&n=1\n```\n"
+    |> List.for_all (fun (_, k) ->
+        match k with
+        | K.Json_key | K.Json_string | K.Json_number | K.Json_literal
+        | K.Punctuation ->
+            false
+        | _ -> true));
+  let shell_doc =
+    "```shell alias=s\n\
+     # setup {{X}} here\n\
+    \  # indented\n\
+     echo hi # trailing\n\
+     ```\n"
+  in
+  let shell_kinds = kinds_of shell_doc in
+  check "shell comment lines are comments, refs carved out"
+    (List.mem ("# setup ", K.Comment) shell_kinds
+    && List.mem (" here", K.Comment) shell_kinds
+    && List.mem ("# indented", K.Comment) shell_kinds);
+  check "a trailing shell comment is not a comment line"
+    (not
+       (List.exists
+          (fun (t, k) -> k = K.Comment && has t "trailing")
+          shell_kinds));
+
   (* a request line that does not parse yields no http tokens *)
   let broken = "```http alias=a\nget lowercase\n```\n" in
   check "broken request line yields no method token"
@@ -408,14 +561,20 @@ let () =
     | S.Missing _ -> true
     | _ -> false);
   check "fields at the ref root are the envelope"
-    (S.fields_at ~response:user_shape ~db:false []
-    = Some [ ("response", user_shape); ("status", S.Scalar "string") ]);
+    (S.level_at ~response:user_shape ~db:false []
+    = Some
+        (S.Fields [ ("response", user_shape); ("status", S.Scalar "string") ]));
   check "fields after a path are the object keys"
-    (match
-       S.fields_at ~response:user_shape ~db:false [ "response"; "body" ]
-     with
-    | Some fields -> List.map fst fields = [ "id"; "name"; "items"; "empty" ]
-    | None -> false);
+    (match S.level_at ~response:user_shape ~db:false [ "response"; "body" ] with
+    | Some (S.Fields fields) ->
+        List.map fst fields = [ "id"; "name"; "items"; "empty" ]
+    | _ -> false);
+  check "an array level offers its elements, not the element's fields"
+    (S.level_at ~response:user_shape ~db:false [ "response"; "body"; "items" ]
+    = Some (S.Elements (S.Object_ [ ("sku", S.Scalar "string") ])));
+  check "an empty array sample offers nothing"
+    (S.level_at ~response:user_shape ~db:false [ "response"; "body"; "empty" ]
+    = None);
   check "type_name flattens arrays"
     (S.type_name (S.Array_ (Some (S.Scalar "string"))) = "array<string>");
   check "suggest tolerates one edit on short names"
@@ -646,6 +805,13 @@ let () =
   check "preview truncates long values"
     ( V.preview ~max_len:10 (V.String "0123456789012345xyz") |> fun s ->
       String.length s <= 16 && has_sub s "\xe2\x80\xa6" );
+  check "preview keeps UTF-8 text as is"
+    (V.preview (V.String "Jos\xc3\xa9") = "\"Jos\xc3\xa9\"");
+  check "preview escapes only quotes, backslashes and control characters"
+    (V.preview (V.String "a\"b\\c\nd") = "\"a\\\"b\\\\c\\nd\"");
+  check "preview truncation never splits a UTF-8 sequence"
+    (V.preview ~max_len:4 (V.String "\xc3\xa9\xc3\xa9\xc3\xa9")
+    = "\"\xc3\xa9\xe2\x80\xa6");
   check "db view value reads the first-row column"
     (V.resolve_prev
        ~response:
@@ -681,6 +847,352 @@ let () =
      with
     | Some h -> has_sub h.markdown "last value: `7`"
     | None -> false);
+
+  (* a result stored without a shape (older runs, failed shell runs) types
+     its refs through a skeleton inferred from the value *)
+  check "a value's skeleton matches the executor's shape"
+    (S.of_value resp_v
+    = S.Object_
+        [
+          ( "body",
+            S.Object_
+              [
+                ("id", S.Scalar "number");
+                ("tags", S.Array_ (Some (S.Scalar "string")));
+              ] );
+        ]);
+  check "an empty array value has no sampled element"
+    (S.of_value (V.Array_ []) = S.Array_ None);
+  check "hover types a ref from the value when no shape was stored"
+    (match
+       Httui_lang.Analyze.hover_at ~values:vals typed_blocks
+         ~offset:(find_sub "id}}&b")
+     with
+    | Some h -> has_sub h.markdown "`number`" && has_sub h.markdown "`7`"
+    | None -> false);
+  check "diagnostics fall back to the value's skeleton"
+    (match Httui_lang.Analyze.diagnostics ~values:vals typed_blocks with
+    | [ d ] -> String.sub typed_doc d.start_ (d.stop_ - d.start_) = "nme"
+    | _ -> false);
+  check "completion falls back to the value's skeleton"
+    (Httui_lang.Analyze.completion_at ~values:vals compl_doc compl_blocks
+       ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "id"; "tags" ]);
+  check "a stored shape wins over the value's skeleton"
+    (Httui_lang.Analyze.completion_at ~shapes ~values:vals compl_doc
+       compl_blocks ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "id"; "name"; "items"; "empty" ]);
+
+  (* --- arrays in ref paths: completion offers indices, a numeric
+     segment steps into the element --- *)
+  let arr_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /a?a={{req1.response.body.items.\n\
+     GET /b?b={{req1.response.body.items.0.\n\
+     GET /c?c={{req1.response.body.items[0].\n\
+     ```\n"
+  in
+  let arr_blocks = Httui_lang.Fence_scanner.scan arr_doc in
+  let after needle = find_in arr_doc needle + String.length needle in
+  let arr_items ?(values = []) needle =
+    Httui_lang.Analyze.completion_at ~shapes ~values arr_doc arr_blocks
+      ~offset:(after needle)
+  in
+  check "an array level completes its first index, typed by the element"
+    (arr_items "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.field_type))
+    = [ ("0", Some "object") ]);
+  let item_v sku = V.Object_ [ ("sku", V.String sku) ] in
+  let many n =
+    [
+      ( "req1",
+        ( V.Object_
+            [
+              ( "body",
+                V.Object_
+                  [
+                    ( "items",
+                      V.Array_ (List.init n (fun j -> item_v (string_of_int j)))
+                    );
+                  ] );
+            ],
+          "success" ) );
+    ]
+  in
+  check "an array level completes the stored array's real indices"
+    (arr_items ~values:(many 3) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "0"; "1"; "2" ]);
+  check "index items sort numerically"
+    ( arr_items ~values:(many 12) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.sort_text)
+    |> fun l -> List.sort compare l = l && List.nth l 10 = Some "000010" );
+  check "index items are capped"
+    (List.length (arr_items ~values:(many 80) "a={{req1.response.body.items.")
+    = Httui_lang.Analyze.max_index_items);
+  check "a numeric segment completes the element's fields"
+    (arr_items "b={{req1.response.body.items.0."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "sku" ]);
+  check "a bracket index completes the element's fields"
+    (arr_items "c={{req1.response.body.items[0]."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "sku" ]);
+  (* closed refs only: unclosed ones above would swallow the line *)
+  let idx_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /d?d={{req1.response.body.items.1.sku}}\n\
+     ```\n"
+  in
+  let idx_blocks = Httui_lang.Fence_scanner.scan idx_doc in
+  check "a numeric segment raises no diagnostic"
+    (Httui_lang.Analyze.diagnostics ~shapes idx_blocks = []);
+  check "hover on a numeric segment shows the element"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes ~values:(many 3) idx_blocks
+         ~offset:(find_in idx_doc "1.sku")
+     with
+    | Some h ->
+        has_sub h.markdown "items.1** — object" && has_sub h.markdown "`sku`"
+    | None -> false);
+  check "hover past a numeric segment shows that element's value"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes ~values:(many 3) idx_blocks
+         ~offset:(find_in idx_doc "sku}}")
+     with
+    | Some h -> has_sub h.markdown "last value: `\"1\"`"
+    | None -> false);
+
+  (* --- completion details: value hints and result state --- *)
+  check "value hints render scalars as themselves"
+    (List.map V.hint [ V.Null; V.Bool true; V.Number "42"; V.String "select" ]
+    = [ "null"; "true"; "42"; "\"select\"" ]);
+  check "value hints render containers by size"
+    (List.map V.hint
+       [
+         V.Array_ [ V.Null; V.Null ];
+         V.Object_ [ ("a", V.Null) ];
+         V.Object_ [ ("a", V.Null); ("b", V.Null) ];
+       ]
+    = [ "Array(2)"; "{1 key}"; "{2 keys}" ]);
+  check "value hints cut long strings on a character boundary"
+    (V.hint ~max_chars:3 (V.String "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9")
+     = "\"\xc3\xa9\xc3\xa9\xe2\x80\xa6\""
+    && V.hint ~max_chars:3 (V.String "abc") = "\"abc\"");
+  let hinted =
+    Httui_lang.Analyze.completion_at ~shapes ~values:vals compl_doc compl_blocks
+      ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.value_hint))
+  in
+  check "field items carry their last value's hint"
+    (List.assoc_opt "id" hinted = Some (Some "7")
+    && List.assoc_opt "name" hinted = Some None);
+  check "index items carry each element's hint"
+    (arr_items ~values:(many 2) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.value_hint)
+    = [ Some "{1 key}"; Some "{1 key}" ]);
+  let alias_items ?(values = []) ?(shapes = []) () =
+    Httui_lang.Analyze.completion_at ~shapes ~values doc blocks
+      ~offset:after_open
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.has_result))
+  in
+  check "alias items know whether a result is stored"
+    (alias_items () = [ ("req1", false) ]
+    && alias_items ~values:vals () = [ ("req1", true) ]
+    && alias_items ~shapes () = [ ("req1", true) ]);
+
+  (* --- hover on refs in prose, resolved against the blocks above --- *)
+  let prose_doc =
+    "Intro {{BASE_URL}}\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     See {{req1.response.body.id}} and {{later.x}}\n\n\
+     ```json\n\
+     {{req1.response.body.id}}\n\
+     ```\n\n\
+     ```http alias=later\n\
+     GET /v\n\
+     ```\n"
+  in
+  let prose_blocks = Httui_lang.Fence_scanner.scan prose_doc in
+  let prose_hover ?(with_doc = true) needle =
+    let offset = find_in prose_doc needle in
+    match
+      if with_doc then
+        Httui_lang.Analyze.hover_at ~doc:prose_doc
+          ~env_keys:[ ("BASE_URL", false) ]
+          ~env_name:"dev"
+          ~env_values:[ ("BASE_URL", "https://x.dev") ]
+          ~shapes ~values:vals prose_blocks ~offset
+      else Httui_lang.Analyze.hover_at ~shapes ~values:vals prose_blocks ~offset
+    with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  check "hover on an env var in prose shows its value"
+    (has_sub (prose_hover "BASE_URL") "`https://x.dev`");
+  check "hover on a block ref in prose is typed by the block above"
+    (let md = prose_hover "id}} and" in
+     has_sub md "`number`" && has_sub md "last value: `7`");
+  check "a prose ref only sees the blocks above it"
+    (has_sub (prose_hover "later.x") "unknown block alias");
+  check "no prose hover inside a non-executable fence"
+    (prose_hover "id}}\n```" = "");
+  check "prose hover needs the document text"
+    (prose_hover ~with_doc:false "BASE_URL" = "");
+
+  (* --- the canonical form is {{alias.response.<path>}}: a path that skips
+     [response] gets a fix, not a field-not-found nor an envelope value --- *)
+  let resp_doc =
+    "```http alias=req\n\
+     GET /u\n\
+     ```\n\n\
+     ```db-postgres alias=q\n\
+     SELECT 1\n\
+     ```\n\n\
+     ```shell alias=sh\n\
+     echo\n\
+     ```\n\n\
+     ```http alias=use\n\
+     GET /{{req.body.items[0].sku}}/{{req.status}}/{{req.nope}}\n\
+     X-A: {{q.results}} {{q.status}} {{sh.stdout}} {{$prev.exit_code}}\n\
+     ```\n"
+  in
+  let resp_blocks = Httui_lang.Fence_scanner.scan resp_doc in
+  let tui_http =
+    S.Object_
+      [
+        ("status", S.Scalar "number");
+        ( "body",
+          S.Object_
+            [
+              ( "items",
+                S.Array_ (Some (S.Object_ [ ("sku", S.Scalar "string") ])) );
+            ] );
+      ]
+  in
+  let resp_diags ?(shapes = []) () =
+    Httui_lang.Analyze.diagnostics ~shapes resp_blocks
+    |> List.map (fun (d : Httui_lang.Analyze.diagnostic) ->
+        (String.sub resp_doc d.start_ (d.stop_ - d.start_), d.message))
+  in
+  check "without a shape, response fields used without response are flagged"
+    (resp_diags ()
+    = [
+        ("body", "Missing `response`: use {{req.response.body.items[0].sku}}");
+        ("status", "Missing `response`: use {{req.response.status}}");
+        ("results", "Missing `response`: use {{q.response.results}}");
+      ]);
+  check "with a shape, a path that resolves under response is flagged"
+    (resp_diags ~shapes:[ ("req", tui_http) ] ()
+    |> List.filter (fun (_, m) -> has_sub m "Missing `response`")
+    |> List.map fst
+    = [ "body"; "status"; "results" ]);
+  check "with a shape, a path that resolves nowhere stays field-not-found"
+    (List.exists
+       (fun (t, m) -> t = "nope" && has_sub m "not found")
+       (resp_diags ~shapes:[ ("req", tui_http) ] ()));
+  let desktop_http = S.Object_ [ ("status_code", S.Scalar "number") ] in
+  check "the envelope status stays valid when the response has none"
+    (not
+       (List.exists
+          (fun (t, _) -> t = "status")
+          (resp_diags ~shapes:[ ("req", desktop_http) ] ())));
+  let resp_hover ?(shapes = []) ?(values = []) needle =
+    match
+      Httui_lang.Analyze.hover_at ~shapes ~values resp_blocks
+        ~offset:(find_in resp_doc needle)
+    with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  let req_vals =
+    [ ("req", (V.Object_ [ ("status", V.Number "200") ], "success")) ]
+  in
+  check "hover on a ref without response shows the fix, not the envelope value"
+    (let md =
+       resp_hover ~shapes:[ ("req", tui_http) ] ~values:req_vals "status}}"
+     in
+     has_sub md "missing `response`: use `{{req.response.status}}`"
+     && not (has_sub md "success"));
+  check "hover without a shape shows the fix too"
+    (has_sub (resp_hover "body.items")
+       "use `{{req.response.body.items[0].sku}}`");
+  check "shell refs and $prev never need response"
+    (not
+       (List.exists
+          (fun (t, _) -> t = "stdout" || t = "exit_code")
+          (resp_diags ~shapes:[ ("req", tui_http) ] ())));
+
+  (* --- storage rows match documents across path spellings: separators,
+     a URI's "/C:/" leftover, drive-letter case (file URIs lower-case it),
+     trailing slashes --- *)
+  let module P = Httui_lang.Vault_path in
+  check "canonical paths agree across Windows spellings"
+    (List.map P.canonical
+       [
+         "C:\\Users\\x\\vault\\api.md";
+         "/C:/Users/x/vault/api.md";
+         "c:/Users/x/vault/api.md";
+       ]
+    = [
+        "c:/Users/x/vault/api.md";
+        "c:/Users/x/vault/api.md";
+        "c:/Users/x/vault/api.md";
+      ]);
+  check "canonical paths keep POSIX paths and drop a trailing slash"
+    (P.canonical "/home/x/vault/" = "/home/x/vault"
+    && P.canonical "/" = "/"
+    && P.canonical "C:\\" = "c:");
+  let no_dirs _ = false in
+  check "the client's root gives the relative path, whatever its spelling"
+    (P.relative ~client_root:(Some "C:\\Users\\x\\vault") ~is_dir:no_dirs
+       "/c:/Users/x/vault/team/api.md"
+     = Some "team/api.md"
+    && P.relative ~client_root:(Some "/home/x/vault/") ~is_dir:no_dirs
+         "/home/x/vault/team/api.md"
+       = Some "team/api.md");
+  let win_marker d = d = "c:/Users/x/vault/envs" in
+  check "a vault marker gives the relative path on a Windows path"
+    (P.relative ~client_root:None ~is_dir:win_marker
+       "C:\\Users\\x\\vault\\team\\api.md"
+    = Some "team/api.md");
+  check "a client root the document is not under falls back to the marker"
+    (P.relative ~client_root:(Some "d:/other") ~is_dir:win_marker
+       "c:/Users/x/vault/team/api.md"
+    = Some "team/api.md");
+  check "no root, no relative path"
+    (P.relative ~client_root:None ~is_dir:no_dirs "c:/Users/x/vault/api.md"
+    = None);
+  let doc_path = "c:\\Users\\x\\vault\\team\\api.md" in
+  let rel = Some "team/api.md" in
+  check "an absolute row matches across separators and drive case"
+    (P.row_matches ~file_path:doc_path ~relative:rel
+       "C:/Users/x/vault/team/api.md"
+    && P.row_matches ~file_path:"/C:/Users/x/vault/team/api.md" ~relative:rel
+         "C:\\Users\\x\\vault\\team\\api.md");
+  check "a relative row matches its own path, written with backslashes too"
+    (P.row_matches ~file_path:doc_path ~relative:rel "team\\api.md"
+    && P.row_matches ~file_path:doc_path ~relative:rel "team/api.md");
+  check "a same-named row of another file does not match"
+    ((not (P.row_matches ~file_path:doc_path ~relative:rel "api.md"))
+    && not
+         (P.row_matches ~file_path:"/home/x/vault/team/api.md"
+            ~relative:(Some "team/api.md") "api.md"));
+  check "without a root, a relative row matches by suffix"
+    (P.row_matches ~file_path:doc_path ~relative:None "api.md");
 
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
@@ -1283,5 +1795,95 @@ let () =
     |> function
       | Some s -> s.decl_range = None
       | None -> true );
+
+  (* --- alias navigation reaches refs in prose, resolved like prose hover:
+     the nearest aliased executable block above --- *)
+  let nav_doc =
+    "Early {{req1.response.a}}\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     See {{req1.response.req1}} and {{$prev.body}}\n\n\
+     ```json\n\
+     {{req1.response.j}}\n\
+     ```\n\n\
+     ```text {{req1.response.f}}\n\
+     x\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.id}}\n\
+     ```\n\n\
+     ```http alias=req1\n\
+     GET /again\n\
+     ```\n\n\
+     Later {{req1.response.b}}\n"
+  in
+  let nav_blocks = Httui_lang.Fence_scanner.scan nav_doc in
+  let nth_at needle k =
+    let n = String.length needle in
+    let rec go i k =
+      if String.sub nav_doc i n = needle then
+        if k = 0 then i else go (i + 1) (k - 1)
+      else go (i + 1) k
+    in
+    go 0 k
+  in
+  let texts ranges =
+    List.map (fun (s, e) -> (s, String.sub nav_doc s (e - s))) ranges
+  in
+  let first_decl = nth_at "alias=req1" 0 + 6 in
+  let see_ref = nth_at "{{req1.response.req1}}" 0 + 2 in
+  let req2_ref = nth_at "{{req1.response.id}}" 0 + 2 in
+  (match
+     Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks ~offset:first_decl
+   with
+  | Some sym ->
+      check "references of an alias include its prose refs below it"
+        (texts sym.ref_ranges = [ (see_ref, "req1"); (req2_ref, "req1") ]);
+      check "rename never reaches a path segment named like the alias"
+        (not (List.mem (see_ref + 14, "req1") (texts sym.ref_ranges)))
+  | None ->
+      check "references of an alias include its prose refs below it" false;
+      check "rename never reaches a path segment named like the alias" false);
+  check "a prose ref name resolves to the nearest declaration above"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks ~offset:(see_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (first_decl, first_decl + 4)
+        && List.length sym.ref_ranges = 2
+    | None -> false);
+  let later_ref = nth_at "{{req1.response.b}}" 0 + 2 in
+  let second_decl = nth_at "alias=req1" 1 + 6 in
+  check "a redeclaration takes over the prose refs below it"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(later_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (second_decl, second_decl + 4)
+        && sym.ref_ranges = [ (later_ref, later_ref + 4) ]
+    | None -> false);
+  check "a prose ref above every declaration resolves to nothing"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(nth_at "{{req1.response.a}}" 0 + 3)
+     with
+    | Some sym -> sym.decl_range = None && sym.ref_ranges = []
+    | None -> false);
+  let prev_ref = nth_at "{{$prev" 0 + 2 in
+  check "$prev in prose resolves to the previous aliased block"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(prev_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (first_decl, first_decl + 4)
+        && sym.ref_ranges = [ (prev_ref, prev_ref + 5) ]
+    | None -> false);
+  check "without the document, prose refs stay out of navigation"
+    (match Httui_lang.Analyze.symbol_at nav_blocks ~offset:first_decl with
+    | Some sym -> sym.ref_ranges = [ (req2_ref, req2_ref + 4) ]
+    | None -> false);
 
   if !failures > 0 then exit 1

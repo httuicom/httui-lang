@@ -1,8 +1,10 @@
 (* Reference analysis over a list of blocks: scope, diagnostics, hover
    and completion. Blocks can only reference aliases declared in blocks
    ABOVE them in the document (DAG by construction). A bare [{{KEY}}]
-   (no dot path) may be an environment variable, which this layer cannot
-   verify — it is never flagged.
+   (no dot path) may be an environment variable: it is flagged only when
+   the caller supplies the active environment's keys and it is neither one
+   of them nor an alias in scope — with no active environment there is
+   nothing to check it against.
 
    [shapes] maps an alias to the inferred shape of its last successful
    response (supplied by the caller; this layer never performs IO).
@@ -50,7 +52,7 @@ let decl_of ~blocks ~index ~scope name =
 
 type typed_ctx = {
   resolve : string list -> Shape.resolution;
-  fields : string list -> (string * Shape.t) list option;
+  level : string list -> Shape.level option;
   value : string list -> Json_value.t option;
       (** value at the path in the last response, when the caller supplied one
           ([values] maps alias -> (response, status)) *)
@@ -64,7 +66,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   if Block.is_shell decl then
     {
       resolve = Shape.resolve_direct ~response:shape;
-      fields = Shape.fields_at_direct ~response:shape;
+      level = Shape.level_at_direct ~response:shape;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, _status) ->
@@ -73,7 +75,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   else if is_prev then
     {
       resolve = Shape.resolve_prev ~response:shape ~db;
-      fields = Shape.fields_at_prev ~response:shape ~db;
+      level = Shape.level_at_prev ~response:shape ~db;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, _status) ->
@@ -82,7 +84,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   else
     {
       resolve = Shape.resolve_ref ~response:shape ~db;
-      fields = Shape.fields_at ~response:shape ~db;
+      level = Shape.level_at ~response:shape ~db;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, status) ->
@@ -90,19 +92,22 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
     }
 
 (* typed resolvers for a ref head, when its declaration has an inferred
-   shape; [None] keeps the ref untyped (no field-level findings) *)
+   shape — the stored one, else one inferred from the stored value; [None]
+   keeps the ref untyped (no field-level findings) *)
 let typed_ctx ~shapes ~values ~blocks ~index ~scope name =
   match decl_of ~blocks ~index ~scope name with
   | None -> None
   | Some (decl : Block.t) ->
       let key = if name = prev_name then decl.alias else Some name in
-      Option.bind
-        (Option.bind key (fun a -> List.assoc_opt a shapes))
-        (fun shape ->
-          Some
-            (ctx_of_shape ~decl ~is_prev:(name = prev_name)
-               ~value_src:(Option.bind key (fun a -> List.assoc_opt a values))
-               shape))
+      let value_src = Option.bind key (fun a -> List.assoc_opt a values) in
+      let shape =
+        match Option.bind key (fun a -> List.assoc_opt a shapes) with
+        | Some shape -> Some shape
+        | None -> Option.map (fun (v, _status) -> Shape.of_value v) value_src
+      in
+      Option.map
+        (ctx_of_shape ~decl ~is_prev:(name = prev_name) ~value_src)
+        shape
 
 (* path segment texts paired with their doc-absolute ranges *)
 let segments_of (b : Block.t) (r : Refs.occurrence) =
@@ -110,6 +115,54 @@ let segments_of (b : Block.t) (r : Refs.occurrence) =
     (fun (s, e) ->
       (String.sub b.content (s - b.content_offset) (e - s), (s, e)))
     r.path_segments
+
+(* Fields a response has, for the [response]-less check when no shape is
+   stored: the http result the executors write, and the db one. *)
+let http_response_fields =
+  [
+    "body";
+    "status";
+    "status_code";
+    "status_text";
+    "headers";
+    "cookies";
+    "size_bytes";
+    "elapsed_ms";
+    "timing";
+  ]
+
+let db_response_fields = [ "results"; "messages"; "stats"; "plan" ]
+
+(* The canonical ref form is [{{alias.response.<path>}}]: a named http/db ref
+   navigates a {response, status} envelope. [Some fixed] (the corrected ref
+   body) when the path skips [response] and would resolve under it —
+   against the inferred shape when there is one, else when its first
+   segment is a field responses have. Shell refs and [$prev] root at the
+   result itself, so they never miss it. The envelope's own [status] stays
+   valid only when the response has no field of that name. *)
+let missing_response ~shapes ~values ~blocks ~index ~scope (r : Refs.occurrence)
+    segs =
+  match (segs, decl_of ~blocks ~index ~scope r.name) with
+  | first :: _, Some (decl : Block.t)
+    when first <> "response" && r.name <> prev_name && not (Block.is_shell decl)
+    ->
+      let resolves =
+        match typed_ctx ~shapes ~values ~blocks ~index ~scope r.name with
+        | Some ctx -> (
+            match ctx.resolve ("response" :: segs) with
+            | Shape.Found _ -> true
+            | _ -> false)
+        | None ->
+            List.mem first
+              (if Block.is_db decl then db_response_fields
+               else http_response_fields)
+      in
+      let n = String.length r.name in
+      if resolves then
+        Some
+          (r.name ^ ".response" ^ String.sub r.text n (String.length r.text - n))
+      else None
+  | _ -> None
 
 let path_until segs ~index name =
   String.concat "."
@@ -231,7 +284,16 @@ let sql_ref_diagnostics ~tables ~resolve_type (b : Block.t) =
                 }
           | _ -> None))
 
-let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
+(* a bare [{{KEY}}] that resolves nowhere: there is an active environment
+   ([env_keys] non-empty), and KEY is neither one of its variables nor an
+   alias in scope *)
+let unknown_variable ~env_keys ~scope (r : Refs.occurrence) =
+  (not r.has_path) && r.name <> prev_name && env_keys <> []
+  && (not (List.mem_assoc r.name env_keys))
+  && not (List.mem_assoc r.name scope)
+
+let diagnostics ?(shapes = []) ?(values = []) ?(env_keys = [])
+    ?(sql_tables_for = fun _ -> []) blocks =
   List.concat
     (List.mapi
        (fun i (b : Block.t) ->
@@ -243,8 +305,8 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
              |> List.filter_map (fun (r : Refs.occurrence) ->
                  let typo_check () =
                    Option.bind
-                     (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope
-                        r.name) (fun ctx ->
+                     (typed_ctx ~shapes ~values ~blocks ~index:i ~scope r.name)
+                     (fun ctx ->
                        field_diagnostic ~resolve:ctx.resolve r (segments_of b r))
                  in
                  if r.name = prev_name then
@@ -258,6 +320,18 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
                          severity = Error;
                        }
                    else typo_check ()
+                 else if unknown_variable ~env_keys ~scope r then
+                   Some
+                     {
+                       start_ = r.name_start;
+                       stop_ = r.name_stop;
+                       message =
+                         Printf.sprintf
+                           "Unknown variable '%s' — not in the active \
+                            environment and no block above declares alias=%s"
+                           r.name r.name;
+                       severity = Warning;
+                     }
                  else if not r.has_path then None
                  else if not (List.mem_assoc r.name scope) then
                    Some
@@ -271,7 +345,24 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
                            r.name r.name;
                        severity = Error;
                      }
-                 else typo_check ())
+                 else
+                   let segs = segments_of b r in
+                   match
+                     missing_response ~shapes ~values ~blocks ~index:i ~scope r
+                       (List.map fst segs)
+                   with
+                   | Some fixed ->
+                       let start_, stop_ = snd (List.hd segs) in
+                       Some
+                         {
+                           start_;
+                           stop_;
+                           message =
+                             Printf.sprintf "Missing `response`: use {{%s}}"
+                               fixed;
+                           severity = Warning;
+                         }
+                   | None -> typo_check ())
            in
            let sql_diags =
              match Block.connection_id b with
@@ -279,8 +370,8 @@ let diagnostics ?(shapes = []) ?(sql_tables_for = fun _ -> []) blocks =
              | Some connection_id ->
                  let resolve_type (r : Refs.occurrence) =
                    Option.bind
-                     (typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope
-                        r.name) (fun ctx ->
+                     (typed_ctx ~shapes ~values ~blocks ~index:i ~scope r.name)
+                     (fun ctx ->
                        match ctx.resolve (List.map fst (segments_of b r)) with
                        | Found shape ->
                            Some
@@ -312,6 +403,43 @@ let executable_block_at blocks ~offset =
   | Some (_, b) as found when Block.is_executable b -> found
   | _ -> None
 
+(* The prose line under [offset] as a pseudo block, with the index its refs
+   resolve from (the blocks above it); [None] inside any fence — a
+   non-executable fence included — or on a fence line. *)
+let prose_at doc blocks ~offset =
+  if
+    offset < 0
+    || offset > String.length doc
+    || block_index_at blocks ~offset <> None
+  then None
+  else
+    let start = Doc_position.line_start_before doc offset in
+    let stop =
+      match String.index_from_opt doc start '\n' with
+      | Some e -> e
+      | None -> String.length doc
+    in
+    let line = String.sub doc start (stop - start) in
+    if Fence_scanner.fence_prefix line <> None then None
+    else
+      let index =
+        List.length
+          (List.filter (fun (b : Block.t) -> b.content_offset <= offset) blocks)
+      in
+      Some
+        ( index,
+          {
+            Block.lang = "";
+            lang_offset = start;
+            alias = None;
+            alias_offset = None;
+            info = [];
+            info_tokens = [];
+            content = line;
+            content_offset = start;
+            open_line = 0;
+          } )
+
 (* --- alias navigation (definition / references / rename) ---------------- *)
 
 type alias_symbol = {
@@ -341,12 +469,63 @@ let decl_index_for blocks ~index name =
   in
   back (index - 1)
 
+(* Every ref the runtime would resolve, with the index it resolves from
+   (refs see the blocks strictly before it): refs in executable blocks
+   (their block's index) and, given [doc], refs on prose lines (the count of
+   blocks above). Refs inside non-executable fences or on fence lines are
+   never analyzed. *)
+let ref_sites ?doc blocks =
+  let in_blocks =
+    List.concat
+      (List.mapi
+         (fun i (b : Block.t) ->
+           if Block.is_executable b then
+             List.map (fun r -> (i, r)) (Refs.of_block b)
+           else [])
+         blocks)
+  in
+  let in_prose =
+    match doc with
+    | None -> []
+    | Some doc ->
+        let n = String.length doc in
+        let rec lines start acc =
+          if start > n then List.rev acc
+          else
+            let eol =
+              match String.index_from_opt doc start '\n' with
+              | Some e -> e
+              | None -> n
+            in
+            let has_ref =
+              let rec scan k =
+                k + 1 < eol
+                && ((doc.[k] = '{' && doc.[k + 1] = '{') || scan (k + 1))
+              in
+              scan start
+            in
+            let acc =
+              if not has_ref then acc
+              else
+                match prose_at doc blocks ~offset:start with
+                | None -> acc
+                | Some (index, line) ->
+                    List.rev_append
+                      (List.map (fun r -> (index, r)) (Refs.of_block line))
+                      acc
+            in
+            lines (eol + 1) acc
+        in
+        lines 0 []
+  in
+  in_blocks @ in_prose
+
 (* Resolve the alias symbol under [offset]: the cursor may sit on the
    alias value in a fence info string (a declaration) or on the name
-   token of a [{{alias...}}] reference. Path segments and prose are not
-   alias tokens, so they yield [None] — rename never touches text that
-   merely looks like an alias. *)
-let symbol_at blocks ~offset =
+   token of a [{{alias...}}] reference — in an executable block or, given
+   [doc], in prose. Path segments are not alias tokens, so they yield
+   [None] — rename never touches text that merely looks like an alias. *)
+let symbol_at ?doc blocks ~offset =
   let arr = Array.of_list blocks in
   let on_decl =
     let n = Array.length arr in
@@ -367,7 +546,12 @@ let symbol_at blocks ~offset =
     match on_decl with
     | Some (i, a) -> Some (i, a)
     | None -> (
-        match executable_block_at blocks ~offset with
+        let target =
+          match executable_block_at blocks ~offset with
+          | Some _ as found -> found
+          | None -> Option.bind doc (fun doc -> prose_at doc blocks ~offset)
+        in
+        match target with
         | None -> None
         | Some (i, b) ->
             Refs.of_block b
@@ -393,17 +577,14 @@ let symbol_at blocks ~offset =
         match decl_idx with
         | None -> []
         | Some d ->
-            List.concat
-              (List.mapi
-                 (fun j (b : Block.t) ->
-                   Refs.of_block b
-                   |> List.filter_map (fun (r : Refs.occurrence) ->
-                       if
-                         r.name = alias
-                         && decl_index_for blocks ~index:j r.name = Some d
-                       then Some (r.name_start, r.name_stop)
-                       else None))
-                 blocks)
+            ref_sites ?doc blocks
+            |> List.filter_map (fun (j, (r : Refs.occurrence)) ->
+                if
+                  r.name = alias
+                  && decl_index_for blocks ~index:j r.name = Some d
+                then Some (r.name_start, r.name_stop)
+                else None)
+            |> List.sort compare
       in
       Some { alias; decl_range; ref_ranges }
 
@@ -479,9 +660,16 @@ let env_value_preview ?(max_len = 80) v =
    [is_secret] from storage). [env_values] holds the literal values of the
    active env's non-secret vars and [env_name] that env's name; secret
    values never reach this layer. *)
-let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
+(* [doc] enables hover on refs in prose (outside every fence): they show
+   the same information, resolved against the blocks above. *)
+let hover_at ?doc ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
     ?(values = []) blocks ~offset =
-  match executable_block_at blocks ~offset with
+  let target =
+    match executable_block_at blocks ~offset with
+    | Some _ as found -> found
+    | None -> Option.bind doc (fun doc -> prose_at doc blocks ~offset)
+  in
+  match target with
   | None -> None
   | Some (i, b) ->
       Refs.of_block b
@@ -506,9 +694,25 @@ let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                 | None -> "")
             | None -> ""
           in
-          match typed_hover with
-          | Some h -> h
-          | None when r.name = prev_name ->
+          (* a path that skips [response] resolves to nothing at run time:
+             say so instead of typing it against the envelope *)
+          let fix =
+            if r.has_path then
+              missing_response ~shapes ~values ~blocks ~index:i ~scope r
+                (List.map fst (segments_of b r))
+            else None
+          in
+          match (fix, typed_hover) with
+          | Some fixed, _ ->
+              {
+                h_start = r.ref_start;
+                h_stop = r.ref_stop;
+                markdown =
+                  Printf.sprintf "**{{%s}}** — missing `response`: use `{{%s}}`"
+                    r.text fixed;
+              }
+          | None, Some h -> h
+          | None, None when r.name = prev_name ->
               let markdown =
                 match prev_decl blocks ~index:i with
                 | Some (decl : Block.t) ->
@@ -527,7 +731,7 @@ let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                 h_stop = r.ref_stop;
                 markdown = markdown ^ value_line;
               }
-          | None ->
+          | None, None ->
               let markdown =
                 match
                   ( r.has_path,
@@ -563,6 +767,14 @@ let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                     | false, None ->
                         Printf.sprintf "**%s** — environment variable %s" r.name
                           source)
+                | false, None, None when env_keys <> [] ->
+                    Printf.sprintf
+                      "**%s** — unknown variable (not in %s, no block above \
+                       declares it)"
+                      r.name
+                      (match env_name with
+                      | Some env -> Printf.sprintf "`%s`" env
+                      | None -> "the active environment")
                 | false, None, None ->
                     Printf.sprintf
                       "**%s** — environment variable or block alias (resolved \
@@ -580,10 +792,21 @@ type completion_item = {
   is_env : bool;
   secret : bool;
   field_type : string option;
-      (** [Some type] when the item is a field of an inferred shape *)
+      (** [Some type] when the item is a field (or an array index) of an
+          inferred shape *)
   block_lang : string option;
       (** fence lang of the declaring block, for block alias items *)
+  sort_text : string option;
+      (** sort key when the label's order is not the wanted one (array indices
+          sort numerically) *)
+  value_hint : string option;
+      (** short preview of the item's value in the last stored result
+          ([Json_value.hint]), for field and index items *)
+  has_result : bool;  (** a block alias item whose block has a stored result *)
 }
+
+(* array levels offer at most this many indices *)
+let max_index_items = 50
 
 (* "req1.response.bo" -> alias + complete segments (the partial last
    segment is the client's filter prefix, not a path step); [None] when
@@ -599,14 +822,22 @@ let parse_path_prefix typed =
   else
     match String.split_on_char '.' typed with
     | alias :: (_ :: _ as rest) ->
-        let strip_index s =
-          match String.index_opt s '[' with
-          | Some i -> String.sub s 0 i
-          | None -> s
+        (* [items[0]] steps into the array like [items.0] *)
+        let split_index s =
+          match String.split_on_char '[' s with
+          | name :: indices ->
+              name
+              :: List.map
+                   (fun i ->
+                     if String.ends_with ~suffix:"]" i then
+                       String.sub i 0 (String.length i - 1)
+                     else "")
+                   indices
+          | [] -> [ s ]
         in
         let complete =
           List.filteri (fun j _ -> j < List.length rest - 1) rest
-          |> List.map strip_index
+          |> List.concat_map split_index
         in
         if alias = "" || List.exists (fun s -> s = "") complete then None
         else Some (alias, complete)
@@ -640,7 +871,8 @@ let shell_fallback_ctx ~blocks ~index ~scope name =
    between). Without a dot it offers the aliases in scope plus the
    environment variable names supplied by the caller; after a dot it
    offers the fields of the alias's inferred shape. *)
-let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
+let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
+    ~offset =
   match executable_block_at blocks ~offset with
   | None -> []
   | Some (i, _) -> (
@@ -653,26 +885,47 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
           | Some (alias, segments) -> (
               match
                 match
-                  typed_ctx ~shapes ~values:[] ~blocks ~index:i ~scope alias
+                  typed_ctx ~shapes ~values ~blocks ~index:i ~scope alias
                 with
                 | Some ctx -> Some ctx
                 | None -> shell_fallback_ctx ~blocks ~index:i ~scope alias
               with
               | None -> []
               | Some ctx -> (
-                  match ctx.fields segments with
+                  let item ?sort_text ?value label shape =
+                    {
+                      label;
+                      is_env = false;
+                      secret = false;
+                      field_type = Some (Shape.type_name shape);
+                      block_lang = None;
+                      sort_text;
+                      value_hint = Option.map Json_value.hint value;
+                      has_result = false;
+                    }
+                  in
+                  match ctx.level segments with
                   | None -> []
-                  | Some fields ->
+                  | Some (Shape.Fields fields) ->
                       List.map
                         (fun (k, s) ->
-                          {
-                            label = k;
-                            is_env = false;
-                            secret = false;
-                            field_type = Some (Shape.type_name s);
-                            block_lang = None;
-                          })
-                        fields))
+                          item ?value:(ctx.value (segments @ [ k ])) k s)
+                        fields
+                  | Some (Shape.Elements el) ->
+                      (* the stored array's real indices when there is one,
+                         else the first index of the sampled element *)
+                      let elements =
+                        match ctx.value segments with
+                        | Some (Json_value.Array_ (_ :: _ as items)) ->
+                            List.filteri (fun j _ -> j < max_index_items) items
+                            |> List.map (fun v -> (Shape.of_value v, Some v))
+                        | _ -> [ (el, None) ]
+                      in
+                      List.mapi
+                        (fun j (s, value) ->
+                          item ~sort_text:(Printf.sprintf "%06d" j) ?value
+                            (string_of_int j) s)
+                        elements))
           | None ->
               List.map
                 (fun (a, (decl : Block.t)) ->
@@ -682,6 +935,10 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
                     secret = false;
                     field_type = None;
                     block_lang = Some decl.lang;
+                    sort_text = None;
+                    value_hint = None;
+                    has_result =
+                      List.mem_assoc a values || List.mem_assoc a shapes;
                   })
                 scope
               @ List.map
@@ -692,5 +949,8 @@ let completion_at ?(env_keys = []) ?(shapes = []) doc blocks ~offset =
                       secret;
                       field_type = None;
                       block_lang = None;
+                      sort_text = None;
+                      value_hint = None;
+                      has_result = false;
                     })
                   env_keys))

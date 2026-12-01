@@ -161,6 +161,7 @@ let () =
              `String "comment";
              `String "keyword";
              `String "number";
+             `String "operator";
              `String "parameter";
              `String "property";
              `String "string";
@@ -191,14 +192,23 @@ let () =
     | Some (`List l) -> l
     | _ -> []
   in
-  check "one diagnostic for ghost" (List.length diags = 1);
+  let message_of d =
+    match member "message" d with Some (`String m) -> m | _ -> ""
+  in
+  (* the second is [{{req1.body.id}}], which skips [response] *)
+  check "an error for ghost and a warning for req1" (List.length diags = 2);
   check "diagnostic message names ghost"
-    (match List.nth_opt diags 0 with
-    | Some d -> (
-        match member "message" d with
-        | Some (`String m) -> contains m "ghost"
-        | _ -> false)
-    | None -> false);
+    (List.exists
+       (fun d ->
+         member "severity" d = Some (`Int 1) && contains (message_of d) "ghost")
+       diags);
+  check "a ref without response says how to write it, before any run"
+    (List.exists
+       (fun d ->
+         member "severity" d = Some (`Int 2)
+         && contains (message_of d)
+              "Missing `response`: use {{req1.response.body.id}}")
+       diags);
 
   (* hover over ghost (line 7, character 21) *)
   send
@@ -409,6 +419,86 @@ let () =
   check "rename on $prev is a no-op (null result)"
     (member "result" (recv ()) = Some `Null);
 
+  (* --- navigation reaches refs in prose, never refs in a non-executable
+     fence: rename from a prose ref rewrites the declaration, the prose ref
+     and the block ref --- *)
+  let prose_nav_doc =
+    "# p\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     Prose {{req1.response.body}} here\n\n\
+     ```json\n\
+     {{req1.response.x}}\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.id}}\n\
+     ```\n"
+  in
+  send
+    (notif "textDocument/didChange"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc [ ("uri", `String "file:///t.md"); ("version", `Int 5) ]
+              );
+              ( "contentChanges",
+                `List [ `Assoc [ ("text", `String prose_nav_doc) ] ] );
+            ]));
+  let _ = recv () in
+  let prose_pos = `Assoc [ ("line", `Int 6); ("character", `Int 9) ] in
+  let line_of loc =
+    match Option.bind (start_of loc) (member "line") with
+    | Some (`Int l) -> l
+    | _ -> -1
+  in
+  send
+    (req 16 "textDocument/rename"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", text_doc);
+              ("position", prose_pos);
+              ("newName", `String "fetch");
+            ]));
+  let prose_edits =
+    match
+      Option.bind
+        (Option.bind (member "result" (recv ())) (member "changes"))
+        (member "file:///t.md")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  check "rename from a prose ref rewrites the decl, the prose and block refs"
+    (List.sort compare (List.map line_of prose_edits) = [ 2; 6; 13 ]
+    && List.for_all
+         (fun e -> member "newText" e = Some (`String "fetch"))
+         prose_edits);
+  send
+    (req 17 "textDocument/references"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", text_doc);
+              ("position", `Assoc [ ("line", `Int 2); ("character", `Int 15) ]);
+              ("context", `Assoc [ ("includeDeclaration", `Bool false) ]);
+            ]));
+  check "references include the prose ref, not the one in a json fence"
+    (match member "result" (recv ()) with
+    | Some (`List l) -> List.sort compare (List.map line_of l) = [ 6; 13 ]
+    | _ -> false);
+  send
+    (req 18 "textDocument/definition"
+       ~params:(`Assoc [ ("textDocument", text_doc); ("position", prose_pos) ]));
+  check "definition from a prose ref jumps to the declaration"
+    (match member "result" (recv ()) with
+    | Some (`List [ loc ]) ->
+        line_of loc = 2
+        && Option.bind (start_of loc) (member "character") = Some (`Int 14)
+    | _ -> false);
+
   (* shutdown / exit *)
   send (req 9 "shutdown");
   let _ = recv () in
@@ -441,6 +531,8 @@ let () =
                                       `String "httui.alias";
                                       `String "httui.env_var";
                                       `String "httui.ref_path";
+                                      `String "boolean";
+                                      `String "punctuation";
                                     ] );
                                 ( "tokenModifiers",
                                   `List
@@ -469,6 +561,10 @@ let () =
   check "announcing client gets httui.* legend"
     (List.mem (`String "httui.alias") legend2
     && List.mem (`String "httui.ref_path") legend2);
+  check "announcing client gets boolean and punctuation, not their fallbacks"
+    (List.mem (`String "boolean") legend2
+    && List.mem (`String "punctuation") legend2
+    && not (List.mem (`String "operator") legend2));
   send_to c2 (notif "initialized" ~params:(`Assoc []));
   send_to c2
     (notif "textDocument/didOpen"
@@ -494,17 +590,17 @@ let () =
     | Some (`List l) -> List.map (function `Int i -> i | _ -> -1) l
     | _ -> []
   in
-  (* legend (sorted, after SQL kinds joined the fallbacks): comment=0,
-     httui.alias=1, httui.env_var=2, httui.ref_path=3, keyword=4, number=5,
-     parameter=6, property=7, string=8, variable=9. Opening fence of req1 on
-     line 2: lang [http] at char 3 (keyword=4), info [alias=] at char 8
-     (parameter=6), declaration [req1] at char 14 (httui.alias=1, declaration
-     bit), then [GET] on line 3 (keyword=4). *)
+  (* legend (sorted): boolean=0, comment=1, httui.alias=2, httui.env_var=3,
+     httui.ref_path=4, keyword=5, number=6, parameter=7, property=8,
+     punctuation=9, string=10, variable=11. Opening fence of req1 on line 2:
+     lang [http] at char 3 (keyword=5), info [alias=] at char 8
+     (parameter=7), declaration [req1] at char 14 (httui.alias=2, declaration
+     bit), then [GET] on line 3 (keyword=5). *)
   check "tokens start with fence lang, info, alias decl, method"
     (match data2 with
-    | 2 :: 3 :: 4 :: 4 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 6
-      :: 0 (* alias= -> fence info *) :: 0 :: 6 :: 4 :: 1
-      :: 1 (* req1 -> alias declaration *) :: 1 :: 0 :: 3 :: 4
+    | 2 :: 3 :: 4 :: 5 :: 0 (* ```http -> lang *) :: 0 :: 5 :: 6 :: 7
+      :: 0 (* alias= -> fence info *) :: 0 :: 6 :: 4 :: 2
+      :: 1 (* req1 -> alias declaration *) :: 1 :: 0 :: 3 :: 5
       :: 0 (* GET -> method *) :: _ ->
         true
     | _ -> false);
@@ -656,17 +752,18 @@ let () =
     | Some (`List l) -> l
     | _ -> []
   in
-  (* doc_bad's [{{req1.body.id}}] skips the [response] envelope segment,
-     so the fresh shape turns it into a field warning next to the ghost
-     error *)
-  check "shape adds a field warning" (List.length rdiags = 2);
-  check "field warning is severity warning with message"
+  (* doc_bad's [{{req1.body.id}}] skips the [response] envelope segment;
+     the fresh shape confirms the path resolves under it *)
+  check "shape keeps one warning next to the ghost error"
+    (List.length rdiags = 2);
+  check "the shape-backed warning says how to write the ref"
     (List.exists
        (fun d ->
          member "severity" d = Some (`Int 2)
          &&
          match member "message" d with
-         | Some (`String m) -> contains m "not found"
+         | Some (`String m) ->
+             contains m "Missing `response`: use {{req1.response.body.id}}"
          | _ -> false)
        rdiags);
 
@@ -939,7 +1036,8 @@ let () =
        (fun i ->
          label_of i = "q"
          && member "detail" i
-            = Some (`String "block alias \xc2\xb7 db-postgres"))
+            = Some
+                (`String "block alias \xc2\xb7 db-postgres \xc2\xb7 no result"))
        in_shell);
   let in_bare_db = complete_at 83 11 28 in
   check "a ref inside a bare db block offers aliases, not SQL"
@@ -1020,9 +1118,552 @@ let () =
   check "env hover never shows a secret's value"
     (contains secret "secret" && not (contains secret "keychain"));
 
+  (* --- helpers for the documents below: open a vault doc, hover and
+     complete in it --- *)
+  let doc_uri name =
+    String.sub vault_uri 0 (String.length vault_uri - String.length "t.md")
+    ^ name
+  in
+  let open_doc ?(version = 1) name text =
+    send_to c3
+      (notif
+         (if version = 1 then "textDocument/didOpen"
+          else "textDocument/didChange")
+         ~params:
+           (`Assoc
+              (if version = 1 then
+                 [
+                   ( "textDocument",
+                     `Assoc
+                       [
+                         ("uri", `String (doc_uri name));
+                         ("languageId", `String "markdown");
+                         ("version", `Int 1);
+                         ("text", `String text);
+                       ] );
+                 ]
+               else
+                 [
+                   ( "textDocument",
+                     `Assoc
+                       [
+                         ("uri", `String (doc_uri name));
+                         ("version", `Int version);
+                       ] );
+                   ( "contentChanges",
+                     `List [ `Assoc [ ("text", `String text) ] ] );
+                 ])));
+    (* the publishDiagnostics answer *)
+    match
+      Option.bind (member "params" (recv_from c3)) (member "diagnostics")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  let at name id method_ line character =
+    send_to c3
+      (req id method_
+         ~params:
+           (`Assoc
+              [
+                ("textDocument", `Assoc [ ("uri", `String (doc_uri name)) ]);
+                ( "position",
+                  `Assoc [ ("line", `Int line); ("character", `Int character) ]
+                );
+              ]));
+    member "result" (recv_result c3 id)
+  in
+  let hover_text name id line character =
+    match
+      Option.bind
+        (Option.bind
+           (at name id "textDocument/hover" line character)
+           (member "contents"))
+        (member "value")
+    with
+    | Some (`String v) -> v
+    | _ -> ""
+  in
+
+  (* --- value previews keep UTF-8 text --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('utf.md', 'who', \
+     '{\"body\":{\"name\":\"string\"}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('utf.md', 'h', 'who', 'success', \
+     '{\"body\":{\"name\":\"Jos\xc3\xa9\"}}')";
+  let _ =
+    open_doc "utf.md"
+      "```http alias=who\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{who.response.body.name}}\n\
+       ```\n"
+  in
+  check "hover shows a non-ASCII value as text"
+    (contains (hover_text "utf.md" 100 5 27) "`\"Jos\xc3\xa9\"`");
+
+  (* --- a re-run updates its old row in place: the latest execution wins
+     over the highest row id --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('rerun.md', 'r', \
+     '{\"body\":{\"n\":\"number\"}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response, executed_at) VALUES ('rerun.md', 'old-content', 'r', 'success', \
+     '{\"body\":{\"n\":2}}', '2026-01-02 10:00:00'), ('rerun.md', \
+     'new-content', 'r', 'success', '{\"body\":{\"n\":1}}', '2026-01-01 \
+     10:00:00')";
+  let _ =
+    open_doc "rerun.md"
+      "```http alias=r\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{r.response.body.n}}\n\
+       ```\n"
+  in
+  check "hover shows the value of the latest execution"
+    (contains (hover_text "rerun.md" 101 5 24) "last value: `2`");
+
+  (* --- stored rows match the exact vault-relative path: a root api.md
+     never leaks its aliases into team/api.md; the absolute form still
+     matches --- *)
+  let shape_row file alias =
+    db_exec
+      (Printf.sprintf
+         "INSERT INTO block_schema_cache VALUES ('%s', '%s', \
+          '{\"body\":{\"id\":\"number\"}}', 1, '')"
+         file alias)
+  in
+  shape_row "api.md" "leak";
+  shape_row "team/api.md" "own";
+  shape_row
+    (String.map (fun c -> if c = '\\' then '/' else c) vault_root
+    ^ "/team/api.md")
+    "abs";
+  let match_diags =
+    open_doc "team/api.md"
+      "```http alias=leak\n\
+       GET /a\n\
+       ```\n\n\
+       ```http alias=own\n\
+       GET /b\n\
+       ```\n\n\
+       ```http alias=abs\n\
+       GET /c\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET \
+       /{{leak.response.body.nope}}/{{own.response.body.nope}}/{{abs.response.body.nope}}\n\
+       ```\n"
+  in
+  let messages =
+    List.filter_map
+      (fun d ->
+        match member "message" d with Some (`String m) -> Some m | _ -> None)
+      match_diags
+  in
+  check "a relative row matches its own vault-relative path"
+    (List.exists (fun m -> contains m "'own.") messages);
+  check "an absolute row still matches"
+    (List.exists (fun m -> contains m "'abs.") messages);
+  check "a row of another file with the same name does not leak"
+    ((not (List.exists (fun m -> contains m "'leak.") messages))
+    && List.length messages = 2);
+
+  (* --- results without a shape: runs stored before shapes existed and
+     failed shell runs still type, hover and complete --- *)
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('noshape.md', 'h1', 'legacy', 'success', \
+     '{\"body\":{\"id\":7}}'), ('noshape.md', 'h2', 'sh', 'error', \
+     '{\"stdout\":\"\",\"stderr\":\"boom\",\"exit_code\":1}')";
+  let noshape_diags =
+    open_doc "noshape.md"
+      "```http alias=legacy\n\
+       GET /u\n\
+       ```\n\n\
+       ```shell alias=sh\n\
+       false\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET \
+       /{{legacy.response.body.id}}/{{sh.stderr}}/{{legacy.response.body.nme}}\n\
+       GET /{{legacy.response.body.\n\
+       ```\n"
+  in
+  check "a result without a shape still flags a missing field"
+    (match noshape_diags with
+    | [ d ] -> (
+        match member "message" d with
+        | Some (`String m) -> contains m "'nme'"
+        | _ -> false)
+    | _ -> false);
+  let legacy_hover = hover_text "noshape.md" 102 9 29 in
+  check "a result without a shape hovers with its type and value"
+    (contains legacy_hover "`number`" && contains legacy_hover "last value: `7`");
+  check "a failed shell run hovers with its output"
+    (contains (hover_text "noshape.md" 103 9 43) "`\"boom\"`");
+  check "a result without a shape completes its fields"
+    (match at "noshape.md" 104 "textDocument/completion" 10 29 with
+    | Some (`List [ item ]) -> member "label" item = Some (`String "id")
+    | _ -> false);
+
+  (* --- arrays in ref paths complete with dot indices --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('arr.md', 'list', \
+     '{\"body\":{\"items\":[{\"sku\":\"string\"}]}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('arr.md', 'h', 'list', 'success', \
+     '{\"body\":{\"items\":[{\"sku\":\"a\"},{\"sku\":\"b\"}]}}')";
+  let _ =
+    open_doc "arr.md"
+      "```http alias=list\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{list.response.body.items.\n\
+       ```\n"
+  in
+  check "an array level completes its indices, not the element's fields"
+    (match at "arr.md" 105 "textDocument/completion" 5 32 with
+    | Some (`List items) ->
+        List.map (fun i -> member "label" i) items
+        = [ Some (`String "0"); Some (`String "1") ]
+        && List.for_all (fun i -> member "kind" i = Some (`Int 5)) items
+        && member "sortText" (List.hd items) = Some (`String "000000")
+    | _ -> false);
+
+  (* --- completion details preview the stored value; alias items say
+     whether the block has a result --- *)
+  let _ =
+    open_doc ~version:2 "arr.md"
+      "```http alias=list\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=idle\n\
+       GET /v\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{list.response.body.items.\n\
+       GET /{{list.response.body.items.1.\n\
+       GET /{{\n\
+       ```\n"
+  in
+  let details_at id line character =
+    match at "arr.md" id "textDocument/completion" line character with
+    | Some (`List items) ->
+        List.map
+          (fun i ->
+            match (member "label" i, member "detail" i) with
+            | Some (`String l), Some (`String d) -> (l, d)
+            | _ -> ("", ""))
+          items
+    | _ -> []
+  in
+  check "index items preview each element"
+    (details_at 106 9 32 = [ ("0", "{1 key}"); ("1", "{1 key}") ]);
+  check "field items preview their last value"
+    (details_at 107 10 34 = [ ("sku", "\"b\"") ]);
+  let alias_details = details_at 108 11 7 in
+  check "alias items say whether the block has a result"
+    (List.assoc_opt "list" alias_details
+     = Some "block alias \xc2\xb7 http \xc2\xb7 cached"
+    && List.assoc_opt "idle" alias_details
+       = Some "block alias \xc2\xb7 http \xc2\xb7 no result");
+
+  (* --- a legacy connection_id= fence completes the connection's schema --- *)
+  let _ =
+    open_doc "legacy.md"
+      "```db-postgres alias=q connection_id=prod\n\
+       SELECT * FROM users u WHERE u.\n\
+       ```\n"
+  in
+  check "a legacy connection_id= fence completes its connection's columns"
+    (match at "legacy.md" 109 "textDocument/completion" 1 30 with
+    | Some (`List items) ->
+        List.sort compare
+          (List.filter_map
+             (fun i ->
+               match member "label" i with
+               | Some (`String l) -> Some l
+               | _ -> None)
+             items)
+        = [ "email"; "id" ]
+    | _ -> false);
+
+  (* --- an unknown bare key is flagged while an environment is active --- *)
+  let unknown_diags =
+    open_doc "unknown.md" "```http alias=u\nGET {{BASE_URL}}/{{NOPE}}\n```\n"
+  in
+  check "an unknown variable is a warning under an active environment"
+    (match unknown_diags with
+    | [ d ] -> (
+        member "severity" d = Some (`Int 2)
+        &&
+        match member "message" d with
+        | Some (`String m) -> contains m "Unknown variable 'NOPE'"
+        | _ -> false)
+    | _ -> false);
+
+  (* --- JSON bodies, query lines and comments carry semantic tokens, on
+     standard types (this client announced none) --- *)
+  let tok_text =
+    "```http alias=j\n\
+     POST /x\n\
+     &size=10\n\
+     # note\n\n\
+     {\"k\": 1, \"b\": true}\n\
+     ```\n"
+  in
+  let _ = open_doc "tokens.md" tok_text in
+  send_to c3
+    (req 110 "textDocument/semanticTokens/full"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", `Assoc [ ("uri", `String (doc_uri "tokens.md")) ]);
+            ]));
+  let legend =
+    [|
+      "comment";
+      "keyword";
+      "number";
+      "operator";
+      "parameter";
+      "property";
+      "string";
+      "variable";
+    |]
+  in
+  (* decode the delta stream into (line, char, length, type) *)
+  let decoded =
+    match
+      Option.bind (member "result" (recv_result c3 110)) (member "data")
+    with
+    | Some (`List l) ->
+        let ints = List.map (function `Int i -> i | _ -> -1) l in
+        let rec go line ch = function
+          | dl :: dc :: len :: ty :: _mods :: rest ->
+              let line = line + dl in
+              let ch = if dl = 0 then ch + dc else dc in
+              (line, ch, len, legend.(ty)) :: go line ch rest
+          | _ -> []
+        in
+        go 0 0 ints
+    | _ -> []
+  in
+  check "a query line's key is a property and its value a string"
+    (List.mem (2, 1, 4, "property") decoded
+    && List.mem (2, 6, 2, "string") decoded
+    && List.mem (2, 0, 1, "operator") decoded);
+  check "a # line is a comment" (List.mem (3, 0, 6, "comment") decoded);
+  check "a JSON body is highlighted"
+    (List.mem (5, 1, 3, "property") decoded
+    && List.mem (5, 6, 1, "number") decoded
+    && List.mem (5, 14, 4, "keyword") decoded
+    && List.mem (5, 0, 1, "operator") decoded);
+
+  (* --- refs in prose hover like refs in blocks --- *)
+  let _ =
+    open_doc "prose.md"
+      "Base is {{BASE_URL}}.\n\n\
+       ```http alias=r\n\
+       GET /u\n\
+       ```\n\n\
+       Last n: {{r.response.body.n}}\n"
+  in
+  check "hover on an env var in prose shows its value"
+    (contains (hover_text "prose.md" 111 0 12) "`https://api.example.com`");
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('prose.md', 'h', 'r', 'success', \
+     '{\"body\":{\"n\":5}}')";
+  check "hover on a block ref in prose shows the block's last value"
+    (contains (hover_text "prose.md" 112 6 27) "last value: `5`");
+
+  (* --- {{req.status}} on a response that has a status: the fix, never the
+     envelope's "success" --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('resp.md', 'req', \
+     '{\"status\":\"number\",\"body\":{\"id\":\"number\"}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('resp.md', 'h', 'req', 'success', \
+     '{\"status\":200,\"body\":{\"id\":1}}')";
+  let resp_diags =
+    open_doc "resp.md"
+      "```http alias=req\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{req.status}}/{{req.response.status}}\n\
+       ```\n"
+  in
+  check "a ref without response gets one warning with the fix"
+    (match resp_diags with
+    | [ d ] -> (
+        member "severity" d = Some (`Int 2)
+        &&
+        match member "message" d with
+        | Some (`String m) -> contains m "use {{req.response.status}}"
+        | _ -> false)
+    | _ -> false);
+  let short = hover_text "resp.md" 113 5 13 in
+  check "hover on {{req.status}} shows the fix, not the envelope value"
+    (contains short "missing `response`" && not (contains short "success"));
+  check "hover on {{req.response.status}} shows the response value"
+    (contains (hover_text "resp.md" 114 5 35) "last value: `200`");
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");
+  (* --- fourth client: the client's rootUri is the vault root, even
+     without any vault marker on disk --- *)
+  let plain_root = Filename.temp_file "httui-lsp-plain" "" in
+  Sys.remove plain_root;
+  Unix.mkdir plain_root 0o755;
+  let plain_root_fwd =
+    String.map (fun c -> if c = '\\' then '/' else c) plain_root
+  in
+  let plain_uri p =
+    let p = if String.length p > 0 && p.[0] = '/' then p else "/" ^ p in
+    "file://" ^ p
+  in
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('n.md', 'root_only', \
+     '{\"body\":{\"id\":\"number\"}}', 1, ''), ('sub/n.md', 'mine', \
+     '{\"body\":{\"id\":\"number\"}}', 1, '')";
+  let c4 = spawn_server ~args:[ "--db"; db_path ] () in
+  send_to c4
+    (req 1 "initialize"
+       ~params:
+         (`Assoc
+            [
+              ("processId", `Null);
+              ("rootUri", `String (plain_uri plain_root_fwd));
+              ("capabilities", `Assoc []);
+            ]));
+  let _ = recv_from c4 in
+  send_to c4 (notif "initialized" ~params:(`Assoc []));
+  send_to c4
+    (notif "textDocument/didOpen"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc
+                  [
+                    ("uri", `String (plain_uri (plain_root_fwd ^ "/sub/n.md")));
+                    ("languageId", `String "markdown");
+                    ("version", `Int 1);
+                    ( "text",
+                      `String
+                        "```http alias=root_only\n\
+                         GET /a\n\
+                         ```\n\n\
+                         ```http alias=mine\n\
+                         GET /b\n\
+                         ```\n\n\
+                         ```http alias=x\n\
+                         GET \
+                         /{{root_only.response.body.nope}}/{{mine.response.body.nope}}\n\
+                         ```\n" );
+                  ] );
+            ]));
+  let root_diags =
+    match
+      Option.bind (member "params" (recv_from c4)) (member "diagnostics")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  check "rootUri anchors vault-relative rows without a vault marker"
+    (match root_diags with
+    | [ d ] -> (
+        match member "message" d with
+        | Some (`String m) -> contains m "'mine."
+        | _ -> false)
+    | _ -> false);
+  send_to c4 (req 9 "shutdown");
+  let _ = recv_from c4 in
+  send_to c4 (notif "exit");
+
+  (* --- fifth client: a Windows-style root. File URIs lower-case the drive
+     letter, while writers store "C:\\..." or "C:/..." --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('C:\\fake\\vault\\team\\win.md', \
+     'winabs', '{\"body\":{\"id\":\"number\"}}', 1, ''), ('team\\win.md', \
+     'winrel', '{\"body\":{\"id\":\"number\"}}', 1, ''), ('win.md', 'winleak', \
+     '{\"body\":{\"id\":\"number\"}}', 1, '')";
+  let c5 = spawn_server ~args:[ "--db"; db_path ] () in
+  send_to c5
+    (req 1 "initialize"
+       ~params:
+         (`Assoc
+            [
+              ("processId", `Null);
+              ("rootUri", `String "file:///C:/fake/vault");
+              ("capabilities", `Assoc []);
+            ]));
+  let _ = recv_from c5 in
+  send_to c5 (notif "initialized" ~params:(`Assoc []));
+  send_to c5
+    (notif "textDocument/didOpen"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc
+                  [
+                    ("uri", `String "file:///C:/fake/vault/team/win.md");
+                    ("languageId", `String "markdown");
+                    ("version", `Int 1);
+                    ( "text",
+                      `String
+                        "```http alias=winabs\n\
+                         GET /a\n\
+                         ```\n\n\
+                         ```http alias=winrel\n\
+                         GET /b\n\
+                         ```\n\n\
+                         ```http alias=winleak\n\
+                         GET /c\n\
+                         ```\n\n\
+                         ```http alias=x\n\
+                         GET \
+                         /{{winabs.response.body.nope}}/{{winrel.response.body.nope}}/{{winleak.response.body.nope}}\n\
+                         ```\n" );
+                  ] );
+            ]));
+  let win_messages =
+    match
+      Option.bind (member "params" (recv_from c5)) (member "diagnostics")
+    with
+    | Some (`List l) ->
+        List.filter_map
+          (fun d ->
+            match member "message" d with
+            | Some (`String m) -> Some m
+            | _ -> None)
+          l
+    | _ -> []
+  in
+  check "Windows paths: an absolute row matches across drive case"
+    (List.exists (fun m -> contains m "'winabs.") win_messages);
+  check "Windows paths: a backslash relative row matches"
+    (List.exists (fun m -> contains m "'winrel.") win_messages);
+  check "Windows paths: a same-named row of another file does not leak"
+    ((not (List.exists (fun m -> contains m "'winleak.") win_messages))
+    && List.length win_messages = 2);
+  send_to c5 (req 9 "shutdown");
+  let _ = recv_from c5 in
+  send_to c5 (notif "exit");
+
   (* best effort: on Windows the server may still hold the file *)
   (try Sys.remove db_path with Sys_error _ -> ());
 

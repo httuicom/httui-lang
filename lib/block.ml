@@ -39,14 +39,16 @@ let info_value t key = List.assoc_opt key t.info
 let known_dialect_suffixes = [ "postgres"; "mysql"; "sqlite" ]
 
 (** Connection a db block runs against: the [connection=] info token (a
-    connection name, the key of the app's schema cache). A legacy
-    [db-<connection>] fence whose suffix is not a dialect keeps working as a
-    fallback. [None] for non-db blocks and db blocks without a connection. *)
+    connection name, the key of the app's schema cache). The legacy
+    [connection_id=] token and a legacy [db-<connection>] fence whose suffix is
+    not a dialect keep working as fallbacks. [None] for non-db blocks and db
+    blocks without a connection. *)
 let connection_id t =
   if not (is_db t) then None
   else
-    match info_value t "connection" with
-    | Some c when c <> "" -> Some c
+    match (info_value t "connection", info_value t "connection_id") with
+    | Some c, _ when c <> "" -> Some c
+    | _, Some c when c <> "" -> Some c
     | _ ->
         if starts_with ~prefix:"db-" t.lang then
           let suffix = String.sub t.lang 3 (String.length t.lang - 3) in
