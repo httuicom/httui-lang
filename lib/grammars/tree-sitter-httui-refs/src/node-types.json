@@ -84,6 +84,10 @@
           "named": true
         },
         {
+          "type": "note_path",
+          "named": true
+        },
+        {
           "type": "prev",
           "named": true
         }
@@ -124,6 +128,10 @@
   },
   {
     "type": "identifier",
+    "named": true
+  },
+  {
+    "type": "note_path",
     "named": true
   },
   {

@@ -47,6 +47,7 @@ table.
 | `httui.http_header_value` | `string` | HTTP header value |
 | `httui.fence_lang` | `keyword` | Language identifier in info string (`http`, `db-postgres`) |
 | `httui.fence_info` | `parameter` | Info string tokens beyond lang (`alias=...`, `timeout=...`) |
+| `httui.note` | `namespace` | Vault-relative note path of a ref to another note (`notes/api/auth.md` in `{{notes/api/auth.md/login.response}}`, trailing `/` excluded) |
 
 **Fallback enforcement:** every `httui.*` kind must declare a fallback.
 A PR that adds a new `httui.*` kind without a fallback is rejected.
@@ -121,7 +122,7 @@ let legend = {
     "type"; "namespace"; "punctuation"; "delimiter";
     "httui.alias"; "httui.env_var"; "httui.ref_path";
     "httui.http_method"; "httui.http_header_name"; "httui.http_header_value";
-    "httui.fence_lang"; "httui.fence_info";
+    "httui.fence_lang"; "httui.fence_info"; "httui.note";
   ];
   token_modifiers = [
     "declaration"; "definition"; "readonly"; "static"; "deprecated";
@@ -135,4 +136,6 @@ Clients announce which subsets they support via `ClientCapabilities`.
 The legend above is the **full** vocab; the legend actually registered is
 computed per client — `httui.*` kinds the client did not announce are
 replaced by their fallback before registration, so no token ever reaches
-a client as an unknown (silently dropped) kind.
+a client as an unknown (silently dropped) kind. Kinds added after the
+first registered set (`httui.note`) are appended after it rather than
+sorted in, so the index of every earlier kind never moves.

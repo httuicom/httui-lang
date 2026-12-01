@@ -94,6 +94,10 @@ let publish_diagnostics uri text =
   let diagnostics =
     Httui_lang.Analyze.diagnostics ~shapes ~values
       ~env_keys:(Env_store.keys_for ~file_path:(T.DocumentUri.to_path uri))
+      ?notes:
+        (Note_store.notes_for ~values:`Missing_shapes
+           ~file_path:(T.DocumentUri.to_path uri)
+           ())
       ~sql_tables_for:(fun connection_id ->
         Sql_schema_store.tables_for ~connection_id)
       blocks
@@ -162,7 +166,13 @@ let compute_legend ~announced_types ~announced_modifiers =
         pick "punctuation" "operator";
       ]
   in
-  legend_types := List.sort_uniq compare names;
+  (* kinds added after the first legend go last, so the index of every
+     earlier kind stays put for clients that cached it *)
+  let appended =
+    [ pick "httui.note" "namespace" ]
+    |> List.filter (fun n -> not (List.mem n names))
+  in
+  legend_types := List.sort_uniq compare names @ appended;
   legend_modifiers :=
     List.filter
       (fun m -> List.mem m announced_modifiers)
@@ -213,6 +223,8 @@ let type_index (kind : Httui_lang.Semantic_tokens.kind) =
     | Httui_lang.Semantic_tokens.Json_number -> "number"
     | Httui_lang.Semantic_tokens.Json_literal ->
         if mem "boolean" then "boolean" else "keyword"
+    | Httui_lang.Semantic_tokens.Note ->
+        if mem "httui.note" then "httui.note" else "namespace"
   in
   let rec idx i = function
     | [] -> 0
@@ -264,7 +276,7 @@ let on_initialize (r : Jsonrpc.Request.t) =
               ~change:T.TextDocumentSyncKind.Full ()))
       ~hoverProvider:(`Bool true)
       ~completionProvider:
-        (T.CompletionOptions.create ~triggerCharacters:[ "{"; "." ] ())
+        (T.CompletionOptions.create ~triggerCharacters:[ "{"; "."; "/" ] ())
       ~semanticTokensProvider:
         (`SemanticTokensOptions
            (T.SemanticTokensOptions.create
@@ -301,6 +313,7 @@ let on_hover (r : Jsonrpc.Request.t) =
           ?env_name ~env_values
           ~shapes:(shapes_for_uri p.textDocument.uri)
           ~values:(values_for_uri p.textDocument.uri)
+          ?notes:(Note_store.notes_for ~file_path ())
           blocks ~offset
       with
       | None -> respond r.id `Null
@@ -352,23 +365,33 @@ let on_completion (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
+      let file_path = T.DocumentUri.to_path p.textDocument.uri in
       let ref_items =
         Httui_lang.Analyze.completion_at
-          ~env_keys:
-            (Env_store.keys_for
-               ~file_path:(T.DocumentUri.to_path p.textDocument.uri))
+          ~env_keys:(Env_store.keys_for ~file_path)
           ~shapes:(shapes_for_uri p.textDocument.uri)
           ~values:(values_for_uri p.textDocument.uri)
+          ?notes:(Note_store.notes_for ~file_path ())
           text blocks ~offset
         |> List.map (fun (it : Httui_lang.Analyze.completion_item) ->
-            match it.field_type with
-            | Some type_ ->
+            match (it.entry, it.field_type) with
+            (* the trailing [/] keeps the path going: the next folder level,
+               or the note's aliases *)
+            | Some Httui_lang.Analyze.Folder_entry, _ ->
+                T.CompletionItem.create ~label:it.label
+                  ~kind:T.CompletionItemKind.Folder ~detail:"folder"
+                  ~insertText:(it.label ^ "/") ()
+            | Some Httui_lang.Analyze.Note_entry, _ ->
+                T.CompletionItem.create ~label:it.label
+                  ~kind:T.CompletionItemKind.File ~detail:"note"
+                  ~insertText:(it.label ^ "/") ()
+            | None, Some type_ ->
                 (* the last value says more than its type, when stored *)
                 T.CompletionItem.create ~label:it.label
                   ~kind:T.CompletionItemKind.Field
                   ~detail:(Option.value it.value_hint ~default:type_)
                   ?sortText:it.sort_text ()
-            | None ->
+            | None, None ->
                 if it.is_env then
                   T.CompletionItem.create ~label:it.label
                     ~kind:T.CompletionItemKind.Constant
@@ -513,18 +536,41 @@ let on_semantic_tokens_delta (r : Jsonrpc.Request.t) =
 let location_of_range text uri ~start ~stop =
   T.Location.create ~uri ~range:(range_of_offsets text ~start ~stop)
 
+(* the alias declaration of a block in another note, read from disk *)
+let cross_definition ~file_path (note, alias) =
+  Option.bind (Note_store.read ~file_path note) (fun (path, other) ->
+      match
+        Httui_lang.Analyze.decl_in_note
+          (Httui_lang.Fence_scanner.scan other)
+          alias
+      with
+      | Some { alias_offset = Some ao; _ } ->
+          Some
+            (location_of_range other
+               (T.DocumentUri.of_path path)
+               ~start:ao
+               ~stop:(ao + String.length alias))
+      | _ -> None)
+
 let on_definition (r : Jsonrpc.Request.t) =
   let p = T.DefinitionParams.t_of_yojson (params_json r.params) in
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
-      | Some { decl_range = Some (s, e); _ } ->
-          let loc =
-            location_of_range text p.textDocument.uri ~start:s ~stop:e
-          in
-          respond r.id (T.Locations.yojson_of_t (`Location [ loc ]))
-      | _ -> respond r.id `Null)
+      let file_path = T.DocumentUri.to_path p.textDocument.uri in
+      let location =
+        match Httui_lang.Analyze.cross_ref_at ~doc:text blocks ~offset with
+        | Some target -> cross_definition ~file_path target
+        | None -> (
+            match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
+            | Some { decl_range = Some (s, e); _ } ->
+                Some
+                  (location_of_range text p.textDocument.uri ~start:s ~stop:e)
+            | _ -> None)
+      in
+      match location with
+      | Some loc -> respond r.id (T.Locations.yojson_of_t (`Location [ loc ]))
+      | None -> respond r.id `Null)
 
 let on_references (r : Jsonrpc.Request.t) =
   let p = T.ReferenceParams.t_of_yojson (params_json r.params) in

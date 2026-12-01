@@ -26,6 +26,7 @@ type kind =
   | Json_literal  (** [true], [false], [null] *)
   | Query_key  (** key of a [?k=v] / [&k=v] continuation line *)
   | Query_value
+  | Note  (** vault-relative note path of a ref to another note *)
 
 type t = {
   t_start : int;  (** doc-absolute byte range *)
@@ -216,8 +217,13 @@ let of_blocks ?(env_keys = []) blocks =
              occurrences
              |> List.concat_map (fun (r : Refs.occurrence) ->
                  let is_prev = r.name = Analyze.prev_name in
+                 (* another note's alias is resolved by diagnostics, which
+                    read that note; tokens stay IO-free *)
+                 let cross = r.note <> None in
                  let known =
-                   if is_prev then Analyze.prev_decl blocks ~index:i <> None
+                   if cross then true
+                   else if is_prev then
+                     Analyze.prev_decl blocks ~index:i <> None
                    else List.mem_assoc r.name scope
                  in
                  let name_kind =
@@ -247,6 +253,16 @@ let of_blocks ?(env_keys = []) blocks =
                         })
                       r.path_segments)
            in
-           declaration @ fence_tokens b @ body_tokens b ~ref_spans @ refs)
+           let notes =
+             List.filter_map
+               (fun (r : Refs.occurrence) ->
+                 Option.map
+                   (fun (n : Refs.note_ref) ->
+                     plain ~start_:n.note_start ~stop_:n.note_stop Note)
+                   r.note)
+               occurrences
+           in
+           declaration @ fence_tokens b @ body_tokens b ~ref_spans @ notes
+           @ refs)
        blocks)
   |> List.sort (fun a b -> compare a.t_start b.t_start)

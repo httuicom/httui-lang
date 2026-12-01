@@ -1886,4 +1886,333 @@ let () =
     | Some sym -> sym.ref_ranges = [ (req2_ref, req2_ref + 4) ]
     | None -> false);
 
+  (* --- refs to another note of the vault --- *)
+  let module A = Httui_lang.Analyze in
+  let contains_sub hay needle =
+    let n = String.length needle in
+    let rec go i =
+      i + n <= String.length hay && (String.sub hay i n = needle || go (i + 1))
+    in
+    go 0
+  in
+  let one_block d = List.hd (Httui_lang.Fence_scanner.scan d) in
+  (match
+     Httui_lang.Refs.of_block
+       (one_block
+          "```http alias=x\n\
+           GET /{{notes/api/auth.md/login.response.body}}\n\
+           ```\n")
+   with
+  | [ r ] ->
+      let doc =
+        "```http alias=x\nGET /{{notes/api/auth.md/login.response.body}}\n```\n"
+      in
+      check "a note path is parsed off the ref"
+        (match r.note with
+        | Some n ->
+            n.note_path = "notes/api/auth.md"
+            && String.sub doc n.note_start (n.note_stop - n.note_start)
+               = "notes/api/auth.md"
+        | None -> false);
+      check "the alias follows the note path"
+        (r.name = "login"
+        && String.sub doc r.name_start (r.name_stop - r.name_start) = "login"
+        && r.local_text = "login.response.body"
+        && r.text = "notes/api/auth.md/login.response.body"
+        && List.length r.path_segments = 2)
+  | _ -> check "a note path is parsed off the ref" false);
+  check "a field named md is a plain ref"
+    (match
+       Httui_lang.Refs.of_block
+         (one_block "```http\nGET /{{req.response.md}}\n```\n")
+     with
+    | [ r ] -> r.note = None && r.name = "req" && r.local_text = r.text
+    | _ -> false);
+  check "$prev never takes a note path"
+    (Httui_lang.Refs.of_block
+       (one_block "```http\nGET /{{a.md/$prev.body}}\n```\n")
+    = []);
+
+  let auth_blocks =
+    Httui_lang.Fence_scanner.scan
+      "```http alias=login\n\
+       POST /login\n\
+       ```\n\n\
+       ```db alias=q\n\
+       SELECT 1\n\
+       ```\n\n\
+       ```json alias=cfg\n\
+       {}\n\
+       ```\n"
+  in
+  let login_value =
+    Httui_lang.Json_value.Object_
+      [
+        ("body", Object_ [ ("token", String "abc") ]); ("status", Number "200");
+      ]
+  in
+  let note_of = function
+    | "notes/api/auth.md" ->
+        Some
+          {
+            A.note_blocks = auth_blocks;
+            note_shapes = [ ("login", Httui_lang.Shape.of_value login_value) ];
+            note_values = [ ("login", (login_value, "success")) ];
+          }
+    | "notes/ops/deploy.md" ->
+        Some
+          {
+            A.note_blocks =
+              Httui_lang.Fence_scanner.scan "```shell alias=build\nmake\n```\n";
+            note_shapes = [];
+            note_values = [];
+          }
+    | "auth.md" ->
+        Some
+          {
+            A.note_blocks =
+              Httui_lang.Fence_scanner.scan "```http alias=login\nGET /\n```\n";
+            note_shapes = [];
+            note_values = [];
+          }
+    | _ -> None
+  in
+  let notes =
+    {
+      A.self = "notes/me.md";
+      lookup = note_of;
+      entries =
+        (function
+        | "" -> [ ("auth.md", A.Note_entry); ("notes", A.Folder_entry) ]
+        | "notes" ->
+            [
+              ("api", A.Folder_entry);
+              ("me.md", A.Note_entry);
+              ("ops", A.Folder_entry);
+            ]
+        | _ -> []);
+    }
+  in
+  let xdoc =
+    "```http alias=local\n\
+     GET /\n\
+     ```\n\n\
+     ```http alias=x\n\
+     GET /{{notes/api/auth.md/login.response.body.token}}\n\
+     X-A: {{notes/api/nope.md/login.response}}\n\
+     X-B: {{notes/api/auth.md/ghost.response}}\n\
+     X-C: {{notes/me.md/local.response}}\n\
+     X-D: {{notes/api/auth.md/login.body.token}}\n\
+     X-E: {{notes/ops/deploy.md/build.stdout}}\n\
+     X-F: {{notes/api/auth.md/q.response.results}}\n\
+     X-G: {{notes/api/auth.md/login.response.body.tokn}}\n\
+     X-H: {{auth.md/login.response.status}}\n\
+     X-I: {{notes/api/auth.md/cfg.x}}\n\
+     X-J: {{notes/api/auth.md/login}}\n\
+     ```\n"
+  in
+  let xblocks = Httui_lang.Fence_scanner.scan xdoc in
+  let at_text needle =
+    let n = String.length needle in
+    let rec go i = if String.sub xdoc i n = needle then i else go (i + 1) in
+    go 0
+  in
+  let xdiags =
+    A.diagnostics ~notes ~env_keys:[ ("BASE_URL", false) ] xblocks
+    |> List.map (fun (d : A.diagnostic) ->
+        (String.sub xdoc d.start_ (d.stop_ - d.start_), d.severity, d.message))
+  in
+  let diag_on text = List.find_opt (fun (t, _, _) -> t = text) xdiags in
+  check "cross refs: one diagnostic per broken ref, none for valid ones"
+    (List.length xdiags = 6);
+  check "an unknown note is an error on its path"
+    (match diag_on "notes/api/nope.md" with
+    | Some (_, A.Error, m) -> contains_sub m "Unknown note 'notes/api/nope.md'"
+    | _ -> false);
+  check "an alias the note does not declare is an error on the alias"
+    (match diag_on "ghost" with
+    | Some (_, A.Error, m) ->
+        contains_sub m "notes/api/auth.md declares no alias=ghost"
+    | _ -> false);
+  check "a path to this very note is an error that gives the local form"
+    (match diag_on "notes/me.md" with
+    | Some (_, A.Error, m) ->
+        contains_sub m "points to this note"
+        && contains_sub m "{{local.response}}"
+    | _ -> false);
+  check "an http target without response is an error with the fix"
+    (List.exists
+       (fun (_, sev, m) ->
+         sev = A.Error
+         && contains_sub m
+              "Missing `response`: use \
+               {{notes/api/auth.md/login.response.body.token}}")
+       xdiags);
+  check "a field typo against the other note's result is a warning"
+    (match diag_on "tokn" with
+    | Some (_, A.Warning, m) ->
+        contains_sub m "'notes/api/auth.md/login.response.body'"
+        && contains_sub m "did you mean 'token'"
+    | _ -> false);
+  check "an alias on a non-executable fence of the other note is unknown"
+    (match diag_on "cfg" with Some (_, A.Error, _) -> true | _ -> false);
+  check "shell targets are read directly, results not run yet are fine"
+    (diag_on "notes/ops/deploy.md" = None
+    && diag_on "build" = None
+    && diag_on "auth.md" = None
+    && not (List.exists (fun (t, _, _) -> t = "q" || t = "results") xdiags));
+  check "a cross ref without a path is not an unknown variable"
+    (not
+       (List.exists (fun (_, _, m) -> contains_sub m "Unknown variable") xdiags));
+  check "without a vault, refs to other notes stay unchecked"
+    (A.diagnostics xblocks = []);
+
+  let xhover ?(notes = notes) needle k =
+    match A.hover_at ~doc:xdoc ~notes xblocks ~offset:(at_text needle + k) with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  let token_hover = xhover "token}}" 1 in
+  check "hover on a field of another note's block types it, named by note"
+    (contains_sub token_hover "**notes/api/auth.md/login.response.body.token**"
+    && contains_sub token_hover "`string`"
+    && contains_sub token_hover "last value: `\"abc\"`");
+  let note_hover = xhover "notes/api/auth.md/login.response.body.token" 2 in
+  check "hover on the note path names the block and its note"
+    (contains_sub note_hover "block alias in `notes/api/auth.md`"
+    && contains_sub note_hover "line 1"
+    && contains_sub note_hover "```http");
+  check "hover on a block with no saved result says so"
+    (contains_sub
+       (xhover "auth.md/login.response.status" 9)
+       "no saved result yet");
+  check "hover on an unknown note says so"
+    (contains_sub (xhover "notes/api/nope.md" 3) "unknown note");
+  check "hover on a path to this note gives the local form"
+    (contains_sub (xhover "notes/me.md" 3) "write `{{local.response}}`");
+  check "hover on a ref without response gives the fix"
+    (contains_sub (xhover "login.body.token" 7) "missing `response`");
+  check "hover without a vault still names the note"
+    (match
+       A.hover_at ~doc:xdoc xblocks ~offset:(at_text "notes/api/nope.md" + 3)
+     with
+    | Some h -> contains_sub h.markdown "`notes/api/nope.md`"
+    | None -> false);
+
+  let complete ?(notes = Some notes) typed =
+    let d = "```http alias=x\nGET /{{" ^ typed ^ "\n```\n" in
+    let offset =
+      String.length "```http alias=x\nGET /{{" + String.length typed
+    in
+    A.completion_at ?notes d (Httui_lang.Fence_scanner.scan d) ~offset
+  in
+  let labels_of items =
+    List.map (fun (i : A.completion_item) -> i.label) items
+  in
+  check "an empty ref offers the vault's top-level notes and folders"
+    (List.map (fun (i : A.completion_item) -> (i.label, i.entry)) (complete "")
+    = [ ("auth.md", Some A.Note_entry); ("notes", Some A.Folder_entry) ]);
+  check "a folder path offers its entries, this note left out"
+    (labels_of (complete "notes/") = [ "api"; "ops" ]
+    && labels_of (complete "notes/o") = [ "api"; "ops" ]);
+  let aliases = complete "notes/api/auth.md/" in
+  check "a note path offers the note's aliases with their block type"
+    (List.map
+       (fun (i : A.completion_item) -> (i.label, i.block_lang, i.has_result))
+       aliases
+     = [ ("login", Some "http", true); ("q", Some "db", false) ]
+    && labels_of (complete "notes/api/auth.md/lo") = [ "login"; "q" ]);
+  check "an alias of another note completes its envelope"
+    (labels_of (complete "notes/api/auth.md/login.") = [ "response"; "status" ]);
+  check "fields of another note's result preview their value"
+    (match complete "notes/api/auth.md/login.response.body." with
+    | [ i ] -> i.label = "token" && i.value_hint = Some "\"abc\""
+    | _ -> false);
+  check "a shell block of another note completes before any run"
+    (List.mem "stdout" (labels_of (complete "notes/ops/deploy.md/build.")));
+  check "this note, unknown notes and escaping paths offer nothing"
+    (complete "notes/me.md/" = []
+    && complete "notes/nope.md/" = []
+    && complete "notes/../" = []);
+  check "without a vault a path offers nothing"
+    (complete ~notes:None "notes/" = [] && complete ~notes:None "" = []);
+  check "a typed path never offers this note's aliases"
+    (let d = "```http alias=a\nGET /\n```\n\n```http alias=x\nGET /{{notes/" in
+     A.completion_at ~notes d
+       (Httui_lang.Fence_scanner.scan d)
+       ~offset:(String.length d)
+     |> List.for_all (fun (i : A.completion_item) -> i.label <> "a")
+     && A.completion_at d
+          (Httui_lang.Fence_scanner.scan d)
+          ~offset:(String.length d)
+        = []);
+
+  let xtoks = Httui_lang.Semantic_tokens.of_blocks xblocks in
+  let tok_text (t : Httui_lang.Semantic_tokens.t) =
+    String.sub xdoc t.t_start (t.t_stop - t.t_start)
+  in
+  check "the note path is a Note token, its trailing slash left out"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Note
+         && tok_text t = "notes/api/auth.md")
+       xtoks);
+  check "the alias after a note path is a resolved Alias token"
+    (List.exists
+       (fun (t : Httui_lang.Semantic_tokens.t) ->
+         t.kind = Httui_lang.Semantic_tokens.Alias
+         && tok_text t = "build"
+         && not t.unresolved)
+       xtoks);
+
+  let ndoc =
+    "```http alias=login\n\
+     GET /\n\
+     ```\n\n\
+     ```http alias=x\n\
+     GET /{{login.response.a}}/{{auth.md/login.response.b}}\n\
+     ```\n"
+  in
+  let nblocks = Httui_lang.Fence_scanner.scan ndoc in
+  let nat needle =
+    let n = String.length needle in
+    let rec go i = if String.sub ndoc i n = needle then i else go (i + 1) in
+    go 0
+  in
+  check "local navigation leaves refs to other notes alone"
+    (match A.symbol_at ~doc:ndoc nblocks ~offset:(nat "login\n") with
+    | Some sym ->
+        sym.ref_ranges
+        = [ (nat "login.response.a", nat "login.response.a" + 5) ]
+    | None -> false);
+  check "a ref to another note is not a local symbol"
+    (A.symbol_at ~doc:ndoc nblocks ~offset:(nat "login.response.b" + 1) = None);
+  check "cross_ref_at finds the note and alias from either span"
+    (A.cross_ref_at ~doc:ndoc nblocks ~offset:(nat "auth.md/" + 1)
+     = Some ("auth.md", "login")
+    && A.cross_ref_at ~doc:ndoc nblocks ~offset:(nat "login.response.b" + 2)
+       = Some ("auth.md", "login")
+    && A.cross_ref_at ~doc:ndoc nblocks ~offset:(nat "response.b" + 1) = None
+    && A.cross_ref_at ~doc:ndoc nblocks ~offset:(nat "login.response.a") = None
+    );
+
+  let module P = Httui_lang.Vault_path in
+  let marker d = d = "/home/x/vault/envs" in
+  check "the vault root is the client's root or the marker's folder"
+    (P.root ~client_root:(Some "/home/x/vault/")
+       ~is_dir:(fun _ -> false)
+       "/home/x/vault/a/b.md"
+     = Some "/home/x/vault"
+    && P.root ~client_root:None ~is_dir:marker "/home/x/vault/a/b.md"
+       = Some "/home/x/vault"
+    && P.root ~client_root:None ~is_dir:(fun _ -> false) "/home/x/vault/b.md"
+       = None);
+  check "note paths must stay inside the vault"
+    (P.safe_segments "notes/api/auth.md" = Some [ "notes"; "api"; "auth.md" ]
+    && P.safe_segments "../x.md" = None
+    && P.safe_segments "a/./x.md" = None
+    && P.safe_segments "a//x.md" = None
+    && P.safe_segments "C:/x.md" = None
+    && P.safe_segments "a\\b.md" = None);
+
   if !failures > 0 then exit 1

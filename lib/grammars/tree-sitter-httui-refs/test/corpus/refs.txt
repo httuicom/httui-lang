@@ -177,3 +177,113 @@ numeric dotted segments
           (number))
         (path_segment
           (identifier))))))
+
+==============================
+note path with folders
+==============================
+{{notes/api/auth.md/login.response.body.token}}
+---
+(source_file
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))
+        (path_segment
+          (identifier))
+        (path_segment
+          (identifier))))))
+
+==============================
+note path at the vault root
+==============================
+{{auth.md/login.response.status}}
+---
+(source_file
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))
+        (path_segment
+          (identifier))))))
+
+==============================
+note path to a shell block
+==============================
+{{notes/ops/deploy.md/build.stdout}}
+---
+(source_file
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))))))
+
+==============================
+note path without a dot path
+==============================
+see {{auth.md/login}} here
+---
+(source_file
+  (text)
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)))
+  (text))
+
+==============================
+note path with index access
+==============================
+{{my-notes/a.md/list.response.items[0].id}}
+---
+(source_file
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))
+        (path_segment
+          (identifier)
+          (index_access
+            (number)))
+        (path_segment
+          (identifier))))))
+
+==============================
+the last .md/ separates note from alias
+==============================
+{{old.md/a.md/req.response}}
+---
+(source_file
+  (ref
+    (ref_body
+      (note_path)
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))))))
+
+==============================
+a field named md stays a plain ref
+==============================
+{{req.response.md}}
+---
+(source_file
+  (ref
+    (ref_body
+      (identifier)
+      (dot_path
+        (path_segment
+          (identifier))
+        (path_segment
+          (identifier))))))

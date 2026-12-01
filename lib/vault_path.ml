@@ -48,17 +48,20 @@ let rec marker_root ~is_dir dir =
   if is_dir (join dir "envs") || is_dir (join dir ".httui") then Some dir
   else Option.bind (parent dir) (marker_root ~is_dir)
 
-(** [file_path] relative to its vault root, with forward slashes: the client's
-    root when the document lies under it, else the nearest ancestor holding a
-    vault marker; [None] when no root is known *)
+(** canonical vault root of [file_path]: the client's root when the document
+    lies under it, else the nearest ancestor holding a vault marker; [None] when
+    no root is known *)
+let root ~client_root ~is_dir file_path =
+  let path = canonical file_path in
+  match Option.map canonical client_root with
+  | Some root when under ~root path -> Some root
+  | _ -> Option.bind (parent path) (marker_root ~is_dir)
+
+(** [file_path] relative to its vault root ([root]), with forward slashes;
+    [None] when no root is known *)
 let relative ~client_root ~is_dir file_path =
   let path = canonical file_path in
-  let root =
-    match Option.map canonical client_root with
-    | Some root when under ~root path -> Some root
-    | _ -> Option.bind (parent path) (marker_root ~is_dir)
-  in
-  Option.bind root (fun root ->
+  Option.bind (root ~client_root ~is_dir file_path) (fun root ->
       if under ~root path then
         let skip =
           String.length root
@@ -66,6 +69,21 @@ let relative ~client_root ~is_dir file_path =
         in
         Some (String.sub path skip (String.length path - skip))
       else None)
+
+(** [Some segments] when [note] is a vault-relative path that stays inside the
+    vault: non-empty segments, none of them [.] or [..], no backslash or drive
+    colon *)
+let safe_segments note =
+  let segments = String.split_on_char '/' note in
+  if
+    List.for_all
+      (fun s ->
+        s <> "" && s <> "." && s <> ".."
+        && (not (String.contains s '\\'))
+        && not (String.contains s ':'))
+      segments
+  then Some segments
+  else None
 
 (** Whether a storage row keyed by [stored] belongs to the document at
     [file_path] ([relative] = its vault-relative path). Writers store either the

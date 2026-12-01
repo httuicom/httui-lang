@@ -13,3 +13,7 @@ let is_dir p = Sys.file_exists p && Sys.is_directory p
     root is known for it *)
 let relative_path ~file_path =
   Httui_lang.Vault_path.relative ~client_root:!client_root ~is_dir file_path
+
+(** canonical vault root of [file_path]; [None] when none is known *)
+let root ~file_path =
+  Httui_lang.Vault_path.root ~client_root:!client_root ~is_dir file_path

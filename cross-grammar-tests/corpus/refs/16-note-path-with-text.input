@@ -1,0 +1,1 @@
+run {{notes/ops/deploy.md/build.stdout}} then {{auth.md/login}}

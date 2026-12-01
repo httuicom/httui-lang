@@ -33,4 +33,6 @@ export const TOKEN_KIND_MAP = {
   // the highlight integration in the CM6 client.
   Identifier: "httui.alias",
   Number: "number",
+  // Vault-relative path of another note, trailing "/" included.
+  NotePath: "httui.note",
 } as const;

@@ -139,13 +139,14 @@ let () =
     (Option.bind caps (member "hoverProvider") = Some (`Bool true));
   check "initialize declares completion"
     (Option.is_some (Option.bind caps (member "completionProvider")));
-  check "completion triggers on ref braces and on qualifier dots"
+  check "completion triggers on ref braces, qualifier dots and note paths"
     (Option.bind
        (Option.bind caps (member "completionProvider"))
        (member "triggerCharacters")
-    = Some (`List [ `String "{"; `String "." ]));
+    = Some (`List [ `String "{"; `String "."; `String "/" ]));
   (* vanilla client did not announce httui.* kinds: the legend must hold
-     only the downgraded fallbacks *)
+     only the downgraded fallbacks; httui.note's fallback comes after the
+     sorted first legend, so no earlier index moved *)
   let legend_types =
     Option.bind
       (Option.bind
@@ -166,6 +167,7 @@ let () =
              `String "property";
              `String "string";
              `String "variable";
+             `String "namespace";
            ]));
   send (notif "initialized" ~params:(`Assoc []));
 
@@ -533,6 +535,7 @@ let () =
                                       `String "httui.ref_path";
                                       `String "boolean";
                                       `String "punctuation";
+                                      `String "httui.note";
                                     ] );
                                 ( "tokenModifiers",
                                   `List
@@ -565,6 +568,9 @@ let () =
     (List.mem (`String "boolean") legend2
     && List.mem (`String "punctuation") legend2
     && not (List.mem (`String "operator") legend2));
+  check "httui.note is appended after the sorted legend, not its fallback"
+    (List.rev legend2 |> List.hd = `String "httui.note"
+    && not (List.mem (`String "namespace") legend2));
   send_to c2 (notif "initialized" ~params:(`Assoc []));
   send_to c2
     (notif "textDocument/didOpen"
@@ -1438,6 +1444,7 @@ let () =
       "property";
       "string";
       "variable";
+      "namespace";
     |]
   in
   (* decode the delta stream into (line, char, length, type) *)
@@ -1518,6 +1525,159 @@ let () =
     (contains short "missing `response`" && not (contains short "success"));
   check "hover on {{req.response.status}} shows the response value"
     (contains (hover_text "resp.md" 114 5 35) "last value: `200`");
+
+  (* --- refs to blocks of other notes, read from the vault on disk --- *)
+  let mkdir_p rel =
+    List.fold_left
+      (fun dir seg ->
+        let d = Filename.concat dir seg in
+        if not (Sys.file_exists d) then Unix.mkdir d 0o755;
+        d)
+      vault_root
+      (String.split_on_char '/' rel)
+    |> ignore
+  in
+  List.iter mkdir_p [ "notes/api"; "notes/ops"; "node_modules/pkg"; ".git" ];
+  write_file
+    (Filename.concat vault_root "notes/api/auth.md")
+    "```http alias=login\nPOST /login\n```\n";
+  write_file
+    (Filename.concat vault_root "notes/ops/deploy.md")
+    "```shell alias=build\nmake\n```\n";
+  (* CRLF endings, as a Windows checkout writes them *)
+  (let oc = open_out_bin (Filename.concat vault_root "auth.md") in
+   output_string oc "# root\r\n\r\n```http alias=root_login\r\nGET /\r\n```\r\n";
+   close_out oc);
+  write_file (Filename.concat vault_root "node_modules/pkg/readme.md") "x\n";
+  write_file (Filename.concat vault_root ".git/notes.md") "x\n";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('notes/api/auth.md', 'h', 'login', 'success', \
+     '{\"status\":200,\"body\":{\"token\":\"abc\"}}')";
+  let xref_diags =
+    open_doc "xref.md"
+      "```http alias=x\n\
+       GET /{{notes/api/auth.md/login.response.body.token}}\n\
+       X-A: {{notes/api/nope.md/login.response}}\n\
+       X-B: {{notes/api/auth.md/ghost.response}}\n\
+       X-C: {{xref.md/x.response}}\n\
+       X-D: {{notes/api/auth.md/login.body.token}}\n\
+       X-E: {{notes/ops/deploy.md/build.stdout}}\n\
+       X-F: {{auth.md/root_login.response.status}}\n\
+       ```\n"
+  in
+  let xref_lines =
+    List.filter_map
+      (fun d ->
+        match
+          ( member "severity" d,
+            Option.bind
+              (Option.bind (member "range" d) (member "start"))
+              (member "line") )
+        with
+        | Some (`Int 1), Some (`Int l) -> Some l
+        | _ -> None)
+      xref_diags
+  in
+  check "cross refs: errors for an unknown note, alias, self path, no response"
+    (List.length xref_diags = 4 && List.sort compare xref_lines = [ 2; 3; 4; 5 ]);
+  check "the missing response error gives the full ref"
+    (List.exists
+       (fun d ->
+         match member "message" d with
+         | Some (`String m) ->
+             contains m "use {{notes/api/auth.md/login.response.body.token}}"
+         | _ -> false)
+       xref_diags);
+  let token_hover = hover_text "xref.md" 120 1 46 in
+  check "hover on another note's field shows its type and last value"
+    (contains token_hover "notes/api/auth.md/login.response.body.token"
+    && contains token_hover "last value: `\"abc\"`");
+  check "hover on a root note's block with no result says so"
+    (contains (hover_text "xref.md" 121 7 10) "no saved result yet");
+  (match at "xref.md" 122 "textDocument/definition" 1 10 with
+  | Some (`List [ loc ]) ->
+      check "definition opens the other note at the alias declaration"
+        ((match member "uri" loc with
+           | Some (`String u) -> Filename.check_suffix u "/notes/api/auth.md"
+           | _ -> false)
+        && Option.bind (start_of loc) (member "line") = Some (`Int 0)
+        && Option.bind (start_of loc) (member "character") = Some (`Int 14))
+  | _ -> check "definition opens the other note at the alias declaration" false);
+  send_to c3
+    (req 123 "textDocument/semanticTokens/full"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", `Assoc [ ("uri", `String (doc_uri "xref.md")) ]);
+            ]));
+  let xref_tokens =
+    match
+      Option.bind (member "result" (recv_result c3 123)) (member "data")
+    with
+    | Some (`List l) ->
+        let ints = List.map (function `Int i -> i | _ -> -1) l in
+        let rec go line ch = function
+          | dl :: dc :: len :: ty :: _mods :: rest ->
+              let line = line + dl in
+              let ch = if dl = 0 then ch + dc else dc in
+              (line, ch, len, legend.(ty)) :: go line ch rest
+          | _ -> []
+        in
+        go 0 0 ints
+    | _ -> []
+  in
+  check "the note path is a namespace token for a client without httui.note"
+    (List.mem (1, 7, 17, "namespace") xref_tokens
+    && List.mem (1, 25, 5, "variable") xref_tokens);
+  let _ =
+    open_doc ~version:2 "xref.md"
+      "```http alias=x\n\
+       A {{\n\
+       B {{notes/\n\
+       C {{notes/api/auth.md/\n\
+       D {{notes/api/auth.md/login.response.body.\n\
+       ```\n"
+  in
+  let items_at id line character =
+    match at "xref.md" id "textDocument/completion" line character with
+    | Some (`List items) -> items
+    | _ -> []
+  in
+  let str k i = match member k i with Some (`String v) -> v | _ -> "" in
+  let top = items_at 124 1 4 in
+  check "an open ref offers the vault's top-level notes and folders"
+    (List.exists
+       (fun i ->
+         str "label" i = "auth.md"
+         && member "kind" i = Some (`Int 17)
+         && str "insertText" i = "auth.md/")
+       top
+    && List.exists
+         (fun i ->
+           str "label" i = "notes"
+           && member "kind" i = Some (`Int 19)
+           && str "insertText" i = "notes/")
+         top);
+  check "hidden, heavy and note-less folders and this note are left out"
+    (not
+       (List.exists
+          (fun i ->
+            List.mem (str "label" i)
+              [ "node_modules"; ".git"; "envs"; "xref.md" ])
+          top));
+  check "a folder path offers its subfolders"
+    (List.map (str "label") (items_at 125 2 10) = [ "api"; "ops" ]);
+  check "a note path offers its aliases with their block type"
+    (match items_at 126 3 22 with
+    | [ i ] ->
+        str "label" i = "login"
+        && str "detail" i = "block alias \xc2\xb7 http \xc2\xb7 cached"
+    | _ -> false);
+  check "fields of another note's result complete with their value"
+    (match items_at 127 4 42 with
+    | [ i ] -> str "label" i = "token" && str "detail" i = "\"abc\""
+    | _ -> false);
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
