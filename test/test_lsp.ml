@@ -1279,6 +1279,26 @@ let () =
     && List.assoc_opt "idle" alias_details
        = Some "block alias \xc2\xb7 http \xc2\xb7 no result");
 
+  (* --- a legacy connection_id= fence completes the connection's schema --- *)
+  let _ =
+    open_doc "legacy.md"
+      "```db-postgres alias=q connection_id=prod\n\
+       SELECT * FROM users u WHERE u.\n\
+       ```\n"
+  in
+  check "a legacy connection_id= fence completes its connection's columns"
+    (match at "legacy.md" 109 "textDocument/completion" 1 30 with
+    | Some (`List items) ->
+        List.sort compare
+          (List.filter_map
+             (fun i ->
+               match member "label" i with
+               | Some (`String l) -> Some l
+               | _ -> None)
+             items)
+        = [ "email"; "id" ]
+    | _ -> false);
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

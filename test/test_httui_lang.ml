@@ -61,6 +61,11 @@ let () =
     (conn "```db-postgres alias=q\nSELECT 1\n```\n" = None);
   check "a legacy non-dialect suffix is still a connection"
     (conn "```db-abc123\nSELECT 1\n```\n" = Some "abc123");
+  check "a legacy connection_id= names the connection"
+    (conn "```db-postgres alias=q connection_id=prod\nSELECT 1\n```\n"
+    = Some "prod");
+  check "connection= wins over a legacy connection_id="
+    (conn "```db connection_id=old connection=new\nSELECT 1\n```\n" = Some "new");
   check "only db blocks have a connection"
     (conn "```http connection=x\nGET /\n```\n" = None);
 
