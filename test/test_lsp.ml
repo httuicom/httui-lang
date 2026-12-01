@@ -1593,6 +1593,77 @@ let () =
   let _ = recv_from c4 in
   send_to c4 (notif "exit");
 
+  (* --- fifth client: a Windows-style root. File URIs lower-case the drive
+     letter, while writers store "C:\\..." or "C:/..." --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('C:\\fake\\vault\\team\\win.md', \
+     'winabs', '{\"body\":{\"id\":\"number\"}}', 1, ''), ('team\\win.md', \
+     'winrel', '{\"body\":{\"id\":\"number\"}}', 1, ''), ('win.md', 'winleak', \
+     '{\"body\":{\"id\":\"number\"}}', 1, '')";
+  let c5 = spawn_server ~args:[ "--db"; db_path ] () in
+  send_to c5
+    (req 1 "initialize"
+       ~params:
+         (`Assoc
+            [
+              ("processId", `Null);
+              ("rootUri", `String "file:///C:/fake/vault");
+              ("capabilities", `Assoc []);
+            ]));
+  let _ = recv_from c5 in
+  send_to c5 (notif "initialized" ~params:(`Assoc []));
+  send_to c5
+    (notif "textDocument/didOpen"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc
+                  [
+                    ("uri", `String "file:///C:/fake/vault/team/win.md");
+                    ("languageId", `String "markdown");
+                    ("version", `Int 1);
+                    ( "text",
+                      `String
+                        "```http alias=winabs\n\
+                         GET /a\n\
+                         ```\n\n\
+                         ```http alias=winrel\n\
+                         GET /b\n\
+                         ```\n\n\
+                         ```http alias=winleak\n\
+                         GET /c\n\
+                         ```\n\n\
+                         ```http alias=x\n\
+                         GET \
+                         /{{winabs.response.body.nope}}/{{winrel.response.body.nope}}/{{winleak.response.body.nope}}\n\
+                         ```\n" );
+                  ] );
+            ]));
+  let win_messages =
+    match
+      Option.bind (member "params" (recv_from c5)) (member "diagnostics")
+    with
+    | Some (`List l) ->
+        List.filter_map
+          (fun d ->
+            match member "message" d with
+            | Some (`String m) -> Some m
+            | _ -> None)
+          l
+    | _ -> []
+  in
+  check "Windows paths: an absolute row matches across drive case"
+    (List.exists (fun m -> contains m "'winabs.") win_messages);
+  check "Windows paths: a backslash relative row matches"
+    (List.exists (fun m -> contains m "'winrel.") win_messages);
+  check "Windows paths: a same-named row of another file does not leak"
+    ((not (List.exists (fun m -> contains m "'winleak.") win_messages))
+    && List.length win_messages = 2);
+  send_to c5 (req 9 "shutdown");
+  let _ = recv_from c5 in
+  send_to c5 (notif "exit");
+
   (* best effort: on Windows the server may still hold the file *)
   (try Sys.remove db_path with Sys_error _ -> ());
 

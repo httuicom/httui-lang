@@ -23,19 +23,10 @@ let rec shape_of_json : Yojson.Safe.t -> Httui_lang.Shape.t = function
   | _ -> Scalar "unknown"
 
 (* Writers disagree on the key: some store the note's absolute path,
-   others a vault-relative one. A row matches the absolute path, or the
-   path relative to the document's vault ([relative], from [Vault]) —
-   exactly, so a root [api.md] never leaks into [team/api.md]. Only when
-   no vault root is known does a stored relative path match by suffix.
-   The filter runs client-side: the table holds one small row per
-   executed alias. *)
-let row_matches ~file_path ~relative stored =
-  let file_path = Vault.clean file_path and stored = Vault.normalize stored in
-  stored = file_path
-  ||
-  match relative with
-  | Some rel -> stored = rel
-  | None -> String.ends_with ~suffix:("/" ^ stored) file_path
+   others a vault-relative one ([Vault_path.row_matches] has the rule).
+   The filter runs client-side: the table holds one small row per executed
+   alias. *)
+let row_matches = Httui_lang.Vault_path.row_matches
 
 (** [(alias, shape)] pairs inferred for the document at absolute path
     [file_path]; [[]] when no database was configured or the read fails

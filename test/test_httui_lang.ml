@@ -1136,6 +1136,64 @@ let () =
           (fun (t, _) -> t = "stdout" || t = "exit_code")
           (resp_diags ~shapes:[ ("req", tui_http) ] ())));
 
+  (* --- storage rows match documents across path spellings: separators,
+     a URI's "/C:/" leftover, drive-letter case (file URIs lower-case it),
+     trailing slashes --- *)
+  let module P = Httui_lang.Vault_path in
+  check "canonical paths agree across Windows spellings"
+    (List.map P.canonical
+       [
+         "C:\\Users\\x\\vault\\api.md";
+         "/C:/Users/x/vault/api.md";
+         "c:/Users/x/vault/api.md";
+       ]
+    = [
+        "c:/Users/x/vault/api.md";
+        "c:/Users/x/vault/api.md";
+        "c:/Users/x/vault/api.md";
+      ]);
+  check "canonical paths keep POSIX paths and drop a trailing slash"
+    (P.canonical "/home/x/vault/" = "/home/x/vault"
+    && P.canonical "/" = "/"
+    && P.canonical "C:\\" = "c:");
+  let no_dirs _ = false in
+  check "the client's root gives the relative path, whatever its spelling"
+    (P.relative ~client_root:(Some "C:\\Users\\x\\vault") ~is_dir:no_dirs
+       "/c:/Users/x/vault/team/api.md"
+     = Some "team/api.md"
+    && P.relative ~client_root:(Some "/home/x/vault/") ~is_dir:no_dirs
+         "/home/x/vault/team/api.md"
+       = Some "team/api.md");
+  let win_marker d = d = "c:/Users/x/vault/envs" in
+  check "a vault marker gives the relative path on a Windows path"
+    (P.relative ~client_root:None ~is_dir:win_marker
+       "C:\\Users\\x\\vault\\team\\api.md"
+    = Some "team/api.md");
+  check "a client root the document is not under falls back to the marker"
+    (P.relative ~client_root:(Some "d:/other") ~is_dir:win_marker
+       "c:/Users/x/vault/team/api.md"
+    = Some "team/api.md");
+  check "no root, no relative path"
+    (P.relative ~client_root:None ~is_dir:no_dirs "c:/Users/x/vault/api.md"
+    = None);
+  let doc_path = "c:\\Users\\x\\vault\\team\\api.md" in
+  let rel = Some "team/api.md" in
+  check "an absolute row matches across separators and drive case"
+    (P.row_matches ~file_path:doc_path ~relative:rel
+       "C:/Users/x/vault/team/api.md"
+    && P.row_matches ~file_path:"/C:/Users/x/vault/team/api.md" ~relative:rel
+         "C:\\Users\\x\\vault\\team\\api.md");
+  check "a relative row matches its own path, written with backslashes too"
+    (P.row_matches ~file_path:doc_path ~relative:rel "team\\api.md"
+    && P.row_matches ~file_path:doc_path ~relative:rel "team/api.md");
+  check "a same-named row of another file does not match"
+    ((not (P.row_matches ~file_path:doc_path ~relative:rel "api.md"))
+    && not
+         (P.row_matches ~file_path:"/home/x/vault/team/api.md"
+            ~relative:(Some "team/api.md") "api.md"));
+  check "without a root, a relative row matches by suffix"
+    (P.row_matches ~file_path:doc_path ~relative:None "api.md");
+
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
   let p = Httui_lang.Doc_position.of_offset mdoc 5 in
