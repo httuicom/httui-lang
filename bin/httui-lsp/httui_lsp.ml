@@ -213,6 +213,18 @@ let on_initialize (r : Jsonrpc.Request.t) =
          | None -> compute_legend ~announced_types:[] ~announced_modifiers:[])
      | None -> compute_legend ~announced_types:[] ~announced_modifiers:[]
    with _ -> compute_legend ~announced_types:[] ~announced_modifiers:[]);
+  (try
+     let p = T.InitializeParams.t_of_yojson (params_json r.params) in
+     let folder =
+       match p.workspaceFolders with
+       | Some (Some (f :: _)) -> Some f.uri
+       | _ -> None
+     in
+     match (p.rootUri, folder) with
+     | Some uri, _ | None, Some uri ->
+         Vault.set_client_root (Some (T.DocumentUri.to_path uri))
+     | None, None -> Vault.set_client_root None
+   with _ -> Vault.set_client_root None);
   let capabilities =
     T.ServerCapabilities.create
       ~textDocumentSync:

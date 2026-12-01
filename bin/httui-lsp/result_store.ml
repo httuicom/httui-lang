@@ -41,11 +41,12 @@ let values_for ~file_path =
       match C.collect_list meta_query () with
       | Error _ -> []
       | Ok rows ->
+          let relative = Vault.relative_path ~file_path in
           let latest =
             List.fold_left
               (fun acc (id, stored, alias) ->
                 if
-                  Schema_store.row_matches ~file_path stored
+                  Schema_store.row_matches ~file_path ~relative stored
                   && not (List.mem_assoc alias acc)
                 then (alias, id) :: acc
                 else acc)

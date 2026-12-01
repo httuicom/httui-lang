@@ -23,15 +23,19 @@ let rec shape_of_json : Yojson.Safe.t -> Httui_lang.Shape.t = function
   | _ -> Scalar "unknown"
 
 (* Writers disagree on the key: some store the note's absolute path,
-   others a vault-relative one. The server only knows the absolute path
-   (from the document URI), so a row matches on equality or when the
-   absolute path ends in "/" + the stored relative path. The filter runs
-   client-side: the table holds one small row per executed alias. *)
-let row_matches ~file_path stored =
-  (* document URIs yield backslash paths on Windows *)
-  let normalize p = String.map (fun c -> if c = '\\' then '/' else c) p in
-  let file_path = normalize file_path and stored = normalize stored in
-  stored = file_path || String.ends_with ~suffix:("/" ^ stored) file_path
+   others a vault-relative one. A row matches the absolute path, or the
+   path relative to the document's vault ([relative], from [Vault]) —
+   exactly, so a root [api.md] never leaks into [team/api.md]. Only when
+   no vault root is known does a stored relative path match by suffix.
+   The filter runs client-side: the table holds one small row per
+   executed alias. *)
+let row_matches ~file_path ~relative stored =
+  let file_path = Vault.clean file_path and stored = Vault.normalize stored in
+  stored = file_path
+  ||
+  match relative with
+  | Some rel -> stored = rel
+  | None -> String.ends_with ~suffix:("/" ^ stored) file_path
 
 (** [(alias, shape)] pairs inferred for the document at absolute path
     [file_path]; [[]] when no database was configured or the read fails
@@ -45,9 +49,10 @@ let shapes_for ~file_path =
       match C.collect_list shapes_query cache_schema_version with
       | Error _ -> []
       | Ok rows ->
+          let relative = Vault.relative_path ~file_path in
           rows
           |> List.filter_map (fun (stored, alias, shape_json) ->
-              if not (row_matches ~file_path stored) then None
+              if not (row_matches ~file_path ~relative stored) then None
               else
                 match Yojson.Safe.from_string shape_json with
                 | exception _ -> None

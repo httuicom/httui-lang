@@ -1131,9 +1131,126 @@ let () =
   check "hover shows the value of the latest execution"
     (contains (hover_text "rerun.md" 101 5 24) "last value: `2`");
 
+  (* --- stored rows match the exact vault-relative path: a root api.md
+     never leaks its aliases into team/api.md; the absolute form still
+     matches --- *)
+  let shape_row file alias =
+    db_exec
+      (Printf.sprintf
+         "INSERT INTO block_schema_cache VALUES ('%s', '%s', \
+          '{\"body\":{\"id\":\"number\"}}', 1, '')"
+         file alias)
+  in
+  shape_row "api.md" "leak";
+  shape_row "team/api.md" "own";
+  shape_row
+    (String.map (fun c -> if c = '\\' then '/' else c) vault_root
+    ^ "/team/api.md")
+    "abs";
+  let match_diags =
+    open_doc "team/api.md"
+      "```http alias=leak\n\
+       GET /a\n\
+       ```\n\n\
+       ```http alias=own\n\
+       GET /b\n\
+       ```\n\n\
+       ```http alias=abs\n\
+       GET /c\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET \
+       /{{leak.response.body.nope}}/{{own.response.body.nope}}/{{abs.response.body.nope}}\n\
+       ```\n"
+  in
+  let messages =
+    List.filter_map
+      (fun d ->
+        match member "message" d with Some (`String m) -> Some m | _ -> None)
+      match_diags
+  in
+  check "a relative row matches its own vault-relative path"
+    (List.exists (fun m -> contains m "'own.") messages);
+  check "an absolute row still matches"
+    (List.exists (fun m -> contains m "'abs.") messages);
+  check "a row of another file with the same name does not leak"
+    ((not (List.exists (fun m -> contains m "'leak.") messages))
+    && List.length messages = 2);
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");
+  (* --- fourth client: the client's rootUri is the vault root, even
+     without any vault marker on disk --- *)
+  let plain_root = Filename.temp_file "httui-lsp-plain" "" in
+  Sys.remove plain_root;
+  Unix.mkdir plain_root 0o755;
+  let plain_root_fwd =
+    String.map (fun c -> if c = '\\' then '/' else c) plain_root
+  in
+  let plain_uri p =
+    let p = if String.length p > 0 && p.[0] = '/' then p else "/" ^ p in
+    "file://" ^ p
+  in
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('n.md', 'root_only', \
+     '{\"body\":{\"id\":\"number\"}}', 1, ''), ('sub/n.md', 'mine', \
+     '{\"body\":{\"id\":\"number\"}}', 1, '')";
+  let c4 = spawn_server ~args:[ "--db"; db_path ] () in
+  send_to c4
+    (req 1 "initialize"
+       ~params:
+         (`Assoc
+            [
+              ("processId", `Null);
+              ("rootUri", `String (plain_uri plain_root_fwd));
+              ("capabilities", `Assoc []);
+            ]));
+  let _ = recv_from c4 in
+  send_to c4 (notif "initialized" ~params:(`Assoc []));
+  send_to c4
+    (notif "textDocument/didOpen"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc
+                  [
+                    ("uri", `String (plain_uri (plain_root_fwd ^ "/sub/n.md")));
+                    ("languageId", `String "markdown");
+                    ("version", `Int 1);
+                    ( "text",
+                      `String
+                        "```http alias=root_only\n\
+                         GET /a\n\
+                         ```\n\n\
+                         ```http alias=mine\n\
+                         GET /b\n\
+                         ```\n\n\
+                         ```http alias=x\n\
+                         GET \
+                         /{{root_only.response.body.nope}}/{{mine.response.body.nope}}\n\
+                         ```\n" );
+                  ] );
+            ]));
+  let root_diags =
+    match
+      Option.bind (member "params" (recv_from c4)) (member "diagnostics")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  check "rootUri anchors vault-relative rows without a vault marker"
+    (match root_diags with
+    | [ d ] -> (
+        match member "message" d with
+        | Some (`String m) -> contains m "'mine."
+        | _ -> false)
+    | _ -> false);
+  send_to c4 (req 9 "shutdown");
+  let _ = recv_from c4 in
+  send_to c4 (notif "exit");
+
   (* best effort: on Windows the server may still hold the file *)
   (try Sys.remove db_path with Sys_error _ -> ());
 
