@@ -403,6 +403,43 @@ let executable_block_at blocks ~offset =
   | Some (_, b) as found when Block.is_executable b -> found
   | _ -> None
 
+(* The prose line under [offset] as a pseudo block, with the index its refs
+   resolve from (the blocks above it); [None] inside any fence — a
+   non-executable fence included — or on a fence line. *)
+let prose_at doc blocks ~offset =
+  if
+    offset < 0
+    || offset > String.length doc
+    || block_index_at blocks ~offset <> None
+  then None
+  else
+    let start = Doc_position.line_start_before doc offset in
+    let stop =
+      match String.index_from_opt doc start '\n' with
+      | Some e -> e
+      | None -> String.length doc
+    in
+    let line = String.sub doc start (stop - start) in
+    if Fence_scanner.fence_prefix line <> None then None
+    else
+      let index =
+        List.length
+          (List.filter (fun (b : Block.t) -> b.content_offset <= offset) blocks)
+      in
+      Some
+        ( index,
+          {
+            Block.lang = "";
+            lang_offset = start;
+            alias = None;
+            alias_offset = None;
+            info = [];
+            info_tokens = [];
+            content = line;
+            content_offset = start;
+            open_line = 0;
+          } )
+
 (* --- alias navigation (definition / references / rename) ---------------- *)
 
 type alias_symbol = {
@@ -432,12 +469,63 @@ let decl_index_for blocks ~index name =
   in
   back (index - 1)
 
+(* Every ref the runtime would resolve, with the index it resolves from
+   (refs see the blocks strictly before it): refs in executable blocks
+   (their block's index) and, given [doc], refs on prose lines (the count of
+   blocks above). Refs inside non-executable fences or on fence lines are
+   never analyzed. *)
+let ref_sites ?doc blocks =
+  let in_blocks =
+    List.concat
+      (List.mapi
+         (fun i (b : Block.t) ->
+           if Block.is_executable b then
+             List.map (fun r -> (i, r)) (Refs.of_block b)
+           else [])
+         blocks)
+  in
+  let in_prose =
+    match doc with
+    | None -> []
+    | Some doc ->
+        let n = String.length doc in
+        let rec lines start acc =
+          if start > n then List.rev acc
+          else
+            let eol =
+              match String.index_from_opt doc start '\n' with
+              | Some e -> e
+              | None -> n
+            in
+            let has_ref =
+              let rec scan k =
+                k + 1 < eol
+                && ((doc.[k] = '{' && doc.[k + 1] = '{') || scan (k + 1))
+              in
+              scan start
+            in
+            let acc =
+              if not has_ref then acc
+              else
+                match prose_at doc blocks ~offset:start with
+                | None -> acc
+                | Some (index, line) ->
+                    List.rev_append
+                      (List.map (fun r -> (index, r)) (Refs.of_block line))
+                      acc
+            in
+            lines (eol + 1) acc
+        in
+        lines 0 []
+  in
+  in_blocks @ in_prose
+
 (* Resolve the alias symbol under [offset]: the cursor may sit on the
    alias value in a fence info string (a declaration) or on the name
-   token of a [{{alias...}}] reference. Path segments and prose are not
-   alias tokens, so they yield [None] — rename never touches text that
-   merely looks like an alias. *)
-let symbol_at blocks ~offset =
+   token of a [{{alias...}}] reference — in an executable block or, given
+   [doc], in prose. Path segments are not alias tokens, so they yield
+   [None] — rename never touches text that merely looks like an alias. *)
+let symbol_at ?doc blocks ~offset =
   let arr = Array.of_list blocks in
   let on_decl =
     let n = Array.length arr in
@@ -458,7 +546,12 @@ let symbol_at blocks ~offset =
     match on_decl with
     | Some (i, a) -> Some (i, a)
     | None -> (
-        match executable_block_at blocks ~offset with
+        let target =
+          match executable_block_at blocks ~offset with
+          | Some _ as found -> found
+          | None -> Option.bind doc (fun doc -> prose_at doc blocks ~offset)
+        in
+        match target with
         | None -> None
         | Some (i, b) ->
             Refs.of_block b
@@ -484,17 +577,14 @@ let symbol_at blocks ~offset =
         match decl_idx with
         | None -> []
         | Some d ->
-            List.concat
-              (List.mapi
-                 (fun j (b : Block.t) ->
-                   Refs.of_block b
-                   |> List.filter_map (fun (r : Refs.occurrence) ->
-                       if
-                         r.name = alias
-                         && decl_index_for blocks ~index:j r.name = Some d
-                       then Some (r.name_start, r.name_stop)
-                       else None))
-                 blocks)
+            ref_sites ?doc blocks
+            |> List.filter_map (fun (j, (r : Refs.occurrence)) ->
+                if
+                  r.name = alias
+                  && decl_index_for blocks ~index:j r.name = Some d
+                then Some (r.name_start, r.name_stop)
+                else None)
+            |> List.sort compare
       in
       Some { alias; decl_range; ref_ranges }
 
@@ -570,43 +660,6 @@ let env_value_preview ?(max_len = 80) v =
    [is_secret] from storage). [env_values] holds the literal values of the
    active env's non-secret vars and [env_name] that env's name; secret
    values never reach this layer. *)
-(* The prose line under [offset] as a pseudo block, with the index its refs
-   resolve from (the blocks above it); [None] inside any fence — a
-   non-executable fence included — or on a fence line. *)
-let prose_at doc blocks ~offset =
-  if
-    offset < 0
-    || offset > String.length doc
-    || block_index_at blocks ~offset <> None
-  then None
-  else
-    let start = Doc_position.line_start_before doc offset in
-    let stop =
-      match String.index_from_opt doc start '\n' with
-      | Some e -> e
-      | None -> String.length doc
-    in
-    let line = String.sub doc start (stop - start) in
-    if Fence_scanner.fence_prefix line <> None then None
-    else
-      let index =
-        List.length
-          (List.filter (fun (b : Block.t) -> b.content_offset <= offset) blocks)
-      in
-      Some
-        ( index,
-          {
-            Block.lang = "";
-            lang_offset = start;
-            alias = None;
-            alias_offset = None;
-            info = [];
-            info_tokens = [];
-            content = line;
-            content_offset = start;
-            open_line = 0;
-          } )
-
 (* [doc] enables hover on refs in prose (outside every fence): they show
    the same information, resolved against the blocks above. *)
 let hover_at ?doc ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])

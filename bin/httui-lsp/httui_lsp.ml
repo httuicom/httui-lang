@@ -518,7 +518,7 @@ let on_definition (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       | Some { decl_range = Some (s, e); _ } ->
           let loc =
             location_of_range text p.textDocument.uri ~start:s ~stop:e
@@ -531,7 +531,7 @@ let on_references (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       | None -> respond r.id `Null
       | Some sym ->
           let ranges =
@@ -552,7 +552,7 @@ let on_rename (r : Jsonrpc.Request.t) =
   with_doc r.id p.textDocument.uri (fun text ->
       let blocks = Httui_lang.Fence_scanner.scan text in
       let offset = offset_of_position text p.position in
-      match Httui_lang.Analyze.symbol_at blocks ~offset with
+      match Httui_lang.Analyze.symbol_at ~doc:text blocks ~offset with
       (* positional [$prev] has no name to rewrite *)
       | Some { decl_range = Some (ds, de); ref_ranges; alias }
         when alias <> Httui_lang.Analyze.prev_name ->

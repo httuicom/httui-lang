@@ -1738,4 +1738,94 @@ let () =
       | Some s -> s.decl_range = None
       | None -> true );
 
+  (* --- alias navigation reaches refs in prose, resolved like prose hover:
+     the nearest aliased executable block above --- *)
+  let nav_doc =
+    "Early {{req1.response.a}}\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     See {{req1.response.req1}} and {{$prev.body}}\n\n\
+     ```json\n\
+     {{req1.response.j}}\n\
+     ```\n\n\
+     ```text {{req1.response.f}}\n\
+     x\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.id}}\n\
+     ```\n\n\
+     ```http alias=req1\n\
+     GET /again\n\
+     ```\n\n\
+     Later {{req1.response.b}}\n"
+  in
+  let nav_blocks = Httui_lang.Fence_scanner.scan nav_doc in
+  let nth_at needle k =
+    let n = String.length needle in
+    let rec go i k =
+      if String.sub nav_doc i n = needle then
+        if k = 0 then i else go (i + 1) (k - 1)
+      else go (i + 1) k
+    in
+    go 0 k
+  in
+  let texts ranges =
+    List.map (fun (s, e) -> (s, String.sub nav_doc s (e - s))) ranges
+  in
+  let first_decl = nth_at "alias=req1" 0 + 6 in
+  let see_ref = nth_at "{{req1.response.req1}}" 0 + 2 in
+  let req2_ref = nth_at "{{req1.response.id}}" 0 + 2 in
+  (match
+     Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks ~offset:first_decl
+   with
+  | Some sym ->
+      check "references of an alias include its prose refs below it"
+        (texts sym.ref_ranges = [ (see_ref, "req1"); (req2_ref, "req1") ]);
+      check "rename never reaches a path segment named like the alias"
+        (not (List.mem (see_ref + 14, "req1") (texts sym.ref_ranges)))
+  | None ->
+      check "references of an alias include its prose refs below it" false;
+      check "rename never reaches a path segment named like the alias" false);
+  check "a prose ref name resolves to the nearest declaration above"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks ~offset:(see_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (first_decl, first_decl + 4)
+        && List.length sym.ref_ranges = 2
+    | None -> false);
+  let later_ref = nth_at "{{req1.response.b}}" 0 + 2 in
+  let second_decl = nth_at "alias=req1" 1 + 6 in
+  check "a redeclaration takes over the prose refs below it"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(later_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (second_decl, second_decl + 4)
+        && sym.ref_ranges = [ (later_ref, later_ref + 4) ]
+    | None -> false);
+  check "a prose ref above every declaration resolves to nothing"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(nth_at "{{req1.response.a}}" 0 + 3)
+     with
+    | Some sym -> sym.decl_range = None && sym.ref_ranges = []
+    | None -> false);
+  let prev_ref = nth_at "{{$prev" 0 + 2 in
+  check "$prev in prose resolves to the previous aliased block"
+    (match
+       Httui_lang.Analyze.symbol_at ~doc:nav_doc nav_blocks
+         ~offset:(prev_ref + 1)
+     with
+    | Some sym ->
+        sym.decl_range = Some (first_decl, first_decl + 4)
+        && sym.ref_ranges = [ (prev_ref, prev_ref + 5) ]
+    | None -> false);
+  check "without the document, prose refs stay out of navigation"
+    (match Httui_lang.Analyze.symbol_at nav_blocks ~offset:first_decl with
+    | Some sym -> sym.ref_ranges = [ (req2_ref, req2_ref + 4) ]
+    | None -> false);
+
   if !failures > 0 then exit 1

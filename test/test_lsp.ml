@@ -419,6 +419,86 @@ let () =
   check "rename on $prev is a no-op (null result)"
     (member "result" (recv ()) = Some `Null);
 
+  (* --- navigation reaches refs in prose, never refs in a non-executable
+     fence: rename from a prose ref rewrites the declaration, the prose ref
+     and the block ref --- *)
+  let prose_nav_doc =
+    "# p\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     Prose {{req1.response.body}} here\n\n\
+     ```json\n\
+     {{req1.response.x}}\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.id}}\n\
+     ```\n"
+  in
+  send
+    (notif "textDocument/didChange"
+       ~params:
+         (`Assoc
+            [
+              ( "textDocument",
+                `Assoc [ ("uri", `String "file:///t.md"); ("version", `Int 5) ]
+              );
+              ( "contentChanges",
+                `List [ `Assoc [ ("text", `String prose_nav_doc) ] ] );
+            ]));
+  let _ = recv () in
+  let prose_pos = `Assoc [ ("line", `Int 6); ("character", `Int 9) ] in
+  let line_of loc =
+    match Option.bind (start_of loc) (member "line") with
+    | Some (`Int l) -> l
+    | _ -> -1
+  in
+  send
+    (req 16 "textDocument/rename"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", text_doc);
+              ("position", prose_pos);
+              ("newName", `String "fetch");
+            ]));
+  let prose_edits =
+    match
+      Option.bind
+        (Option.bind (member "result" (recv ())) (member "changes"))
+        (member "file:///t.md")
+    with
+    | Some (`List l) -> l
+    | _ -> []
+  in
+  check "rename from a prose ref rewrites the decl, the prose and block refs"
+    (List.sort compare (List.map line_of prose_edits) = [ 2; 6; 13 ]
+    && List.for_all
+         (fun e -> member "newText" e = Some (`String "fetch"))
+         prose_edits);
+  send
+    (req 17 "textDocument/references"
+       ~params:
+         (`Assoc
+            [
+              ("textDocument", text_doc);
+              ("position", `Assoc [ ("line", `Int 2); ("character", `Int 15) ]);
+              ("context", `Assoc [ ("includeDeclaration", `Bool false) ]);
+            ]));
+  check "references include the prose ref, not the one in a json fence"
+    (match member "result" (recv ()) with
+    | Some (`List l) -> List.sort compare (List.map line_of l) = [ 6; 13 ]
+    | _ -> false);
+  send
+    (req 18 "textDocument/definition"
+       ~params:(`Assoc [ ("textDocument", text_doc); ("position", prose_pos) ]));
+  check "definition from a prose ref jumps to the declaration"
+    (match member "result" (recv ()) with
+    | Some (`List [ loc ]) ->
+        line_of loc = 2
+        && Option.bind (start_of loc) (member "character") = Some (`Int 14)
+    | _ -> false);
+
   (* shutdown / exit *)
   send (req 9 "shutdown");
   let _ = recv () in
