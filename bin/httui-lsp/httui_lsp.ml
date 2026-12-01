@@ -341,7 +341,8 @@ let on_completion (r : Jsonrpc.Request.t) =
             match it.field_type with
             | Some type_ ->
                 T.CompletionItem.create ~label:it.label
-                  ~kind:T.CompletionItemKind.Field ~detail:type_ ()
+                  ~kind:T.CompletionItemKind.Field ~detail:type_
+                  ?sortText:it.sort_text ()
             | None ->
                 if it.is_env then
                   T.CompletionItem.create ~label:it.label

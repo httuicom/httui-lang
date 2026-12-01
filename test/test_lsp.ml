@@ -1214,6 +1214,32 @@ let () =
     | Some (`List [ item ]) -> member "label" item = Some (`String "id")
     | _ -> false);
 
+  (* --- arrays in ref paths complete with dot indices --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('arr.md', 'list', \
+     '{\"body\":{\"items\":[{\"sku\":\"string\"}]}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('arr.md', 'h', 'list', 'success', \
+     '{\"body\":{\"items\":[{\"sku\":\"a\"},{\"sku\":\"b\"}]}}')";
+  let _ =
+    open_doc "arr.md"
+      "```http alias=list\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{list.response.body.items.\n\
+       ```\n"
+  in
+  check "an array level completes its indices, not the element's fields"
+    (match at "arr.md" 105 "textDocument/completion" 5 32 with
+    | Some (`List items) ->
+        List.map (fun i -> member "label" i) items
+        = [ Some (`String "0"); Some (`String "1") ]
+        && List.for_all (fun i -> member "kind" i = Some (`Int 5)) items
+        && member "sortText" (List.hd items) = Some (`String "000000")
+    | _ -> false);
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

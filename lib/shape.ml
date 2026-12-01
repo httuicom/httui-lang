@@ -151,23 +151,27 @@ let shell_result =
       ("format", Scalar "string");
     ]
 
-let fields_of_resolution = function
-  | Found shape -> (
-      let rec element = function Array_ (Some el) -> element el | s -> s in
-      match element shape with Object_ fields -> Some fields | _ -> None)
-  | Missing _ | Not_object _ | Opaque -> None
+(* What a complete path offers next: the keys of an object, or the
+   indices of an array — runtimes index arrays with a numeric segment
+   ([items.0.id]), so completion never steps into the sampled element on
+   its own. [Elements] carries that element, which types every index. *)
+type level = Fields of (string * t) list | Elements of t
 
-(* fields reachable after [segments] (all complete), for path
-   completion; [None] when the level cannot be verified or is not an
-   object *)
-let fields_at ~response ~db segments =
-  fields_of_resolution (resolve_ref ~response ~db segments)
+let level_of_resolution = function
+  | Found (Object_ fields) -> Some (Fields fields)
+  | Found (Array_ (Some el)) -> Some (Elements el)
+  | Found (Scalar _ | Array_ None) | Missing _ | Not_object _ | Opaque -> None
 
-let fields_at_prev ~response ~db segments =
-  fields_of_resolution (resolve_prev ~response ~db segments)
+(* the level reached after [segments] (all complete), for path
+   completion; [None] when it cannot be verified or holds no children *)
+let level_at ~response ~db segments =
+  level_of_resolution (resolve_ref ~response ~db segments)
 
-let fields_at_direct ~response segments =
-  fields_of_resolution (resolve_direct ~response segments)
+let level_at_prev ~response ~db segments =
+  level_of_resolution (resolve_prev ~response ~db segments)
+
+let level_at_direct ~response segments =
+  level_of_resolution (resolve_direct ~response segments)
 
 let edit_distance a b =
   let la = String.length a and lb = String.length b in

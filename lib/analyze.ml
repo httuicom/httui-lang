@@ -50,7 +50,7 @@ let decl_of ~blocks ~index ~scope name =
 
 type typed_ctx = {
   resolve : string list -> Shape.resolution;
-  fields : string list -> (string * Shape.t) list option;
+  level : string list -> Shape.level option;
   value : string list -> Json_value.t option;
       (** value at the path in the last response, when the caller supplied one
           ([values] maps alias -> (response, status)) *)
@@ -64,7 +64,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   if Block.is_shell decl then
     {
       resolve = Shape.resolve_direct ~response:shape;
-      fields = Shape.fields_at_direct ~response:shape;
+      level = Shape.level_at_direct ~response:shape;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, _status) ->
@@ -73,7 +73,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   else if is_prev then
     {
       resolve = Shape.resolve_prev ~response:shape ~db;
-      fields = Shape.fields_at_prev ~response:shape ~db;
+      level = Shape.level_at_prev ~response:shape ~db;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, _status) ->
@@ -82,7 +82,7 @@ let ctx_of_shape ~(decl : Block.t) ~is_prev ~value_src shape =
   else
     {
       resolve = Shape.resolve_ref ~response:shape ~db;
-      fields = Shape.fields_at ~response:shape ~db;
+      level = Shape.level_at ~response:shape ~db;
       value =
         (fun segs ->
           Option.bind value_src (fun (response, status) ->
@@ -584,10 +584,17 @@ type completion_item = {
   is_env : bool;
   secret : bool;
   field_type : string option;
-      (** [Some type] when the item is a field of an inferred shape *)
+      (** [Some type] when the item is a field (or an array index) of an
+          inferred shape *)
   block_lang : string option;
       (** fence lang of the declaring block, for block alias items *)
+  sort_text : string option;
+      (** sort key when the label's order is not the wanted one (array indices
+          sort numerically) *)
 }
+
+(* array levels offer at most this many indices *)
+let max_index_items = 50
 
 (* "req1.response.bo" -> alias + complete segments (the partial last
    segment is the client's filter prefix, not a path step); [None] when
@@ -603,14 +610,22 @@ let parse_path_prefix typed =
   else
     match String.split_on_char '.' typed with
     | alias :: (_ :: _ as rest) ->
-        let strip_index s =
-          match String.index_opt s '[' with
-          | Some i -> String.sub s 0 i
-          | None -> s
+        (* [items[0]] steps into the array like [items.0] *)
+        let split_index s =
+          match String.split_on_char '[' s with
+          | name :: indices ->
+              name
+              :: List.map
+                   (fun i ->
+                     if String.ends_with ~suffix:"]" i then
+                       String.sub i 0 (String.length i - 1)
+                     else "")
+                   indices
+          | [] -> [ s ]
         in
         let complete =
           List.filteri (fun j _ -> j < List.length rest - 1) rest
-          |> List.map strip_index
+          |> List.concat_map split_index
         in
         if alias = "" || List.exists (fun s -> s = "") complete then None
         else Some (alias, complete)
@@ -665,19 +680,35 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
               with
               | None -> []
               | Some ctx -> (
-                  match ctx.fields segments with
+                  let item ?sort_text label shape =
+                    {
+                      label;
+                      is_env = false;
+                      secret = false;
+                      field_type = Some (Shape.type_name shape);
+                      block_lang = None;
+                      sort_text;
+                    }
+                  in
+                  match ctx.level segments with
                   | None -> []
-                  | Some fields ->
-                      List.map
-                        (fun (k, s) ->
-                          {
-                            label = k;
-                            is_env = false;
-                            secret = false;
-                            field_type = Some (Shape.type_name s);
-                            block_lang = None;
-                          })
-                        fields))
+                  | Some (Shape.Fields fields) ->
+                      List.map (fun (k, s) -> item k s) fields
+                  | Some (Shape.Elements el) ->
+                      (* the stored array's real indices when there is one,
+                         else the first index of the sampled element *)
+                      let elements =
+                        match ctx.value segments with
+                        | Some (Json_value.Array_ (_ :: _ as items)) ->
+                            List.filteri (fun j _ -> j < max_index_items) items
+                            |> List.map Shape.of_value
+                        | _ -> [ el ]
+                      in
+                      List.mapi
+                        (fun j s ->
+                          item ~sort_text:(Printf.sprintf "%06d" j)
+                            (string_of_int j) s)
+                        elements))
           | None ->
               List.map
                 (fun (a, (decl : Block.t)) ->
@@ -687,6 +718,7 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                     secret = false;
                     field_type = None;
                     block_lang = Some decl.lang;
+                    sort_text = None;
                   })
                 scope
               @ List.map
@@ -697,5 +729,6 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                       secret;
                       field_type = None;
                       block_lang = None;
+                      sort_text = None;
                     })
                   env_keys))

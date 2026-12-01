@@ -408,14 +408,20 @@ let () =
     | S.Missing _ -> true
     | _ -> false);
   check "fields at the ref root are the envelope"
-    (S.fields_at ~response:user_shape ~db:false []
-    = Some [ ("response", user_shape); ("status", S.Scalar "string") ]);
+    (S.level_at ~response:user_shape ~db:false []
+    = Some
+        (S.Fields [ ("response", user_shape); ("status", S.Scalar "string") ]));
   check "fields after a path are the object keys"
-    (match
-       S.fields_at ~response:user_shape ~db:false [ "response"; "body" ]
-     with
-    | Some fields -> List.map fst fields = [ "id"; "name"; "items"; "empty" ]
-    | None -> false);
+    (match S.level_at ~response:user_shape ~db:false [ "response"; "body" ] with
+    | Some (S.Fields fields) ->
+        List.map fst fields = [ "id"; "name"; "items"; "empty" ]
+    | _ -> false);
+  check "an array level offers its elements, not the element's fields"
+    (S.level_at ~response:user_shape ~db:false [ "response"; "body"; "items" ]
+    = Some (S.Elements (S.Object_ [ ("sku", S.Scalar "string") ])));
+  check "an empty array sample offers nothing"
+    (S.level_at ~response:user_shape ~db:false [ "response"; "body"; "empty" ]
+    = None);
   check "type_name flattens arrays"
     (S.type_name (S.Array_ (Some (S.Scalar "string"))) = "array<string>");
   check "suggest tolerates one edit on short names"
@@ -725,6 +731,93 @@ let () =
        compl_blocks ~offset:dot
     |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
     = [ "id"; "name"; "items"; "empty" ]);
+
+  (* --- arrays in ref paths: completion offers indices, a numeric
+     segment steps into the element --- *)
+  let arr_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /a?a={{req1.response.body.items.\n\
+     GET /b?b={{req1.response.body.items.0.\n\
+     GET /c?c={{req1.response.body.items[0].\n\
+     ```\n"
+  in
+  let arr_blocks = Httui_lang.Fence_scanner.scan arr_doc in
+  let after needle = find_in arr_doc needle + String.length needle in
+  let arr_items ?(values = []) needle =
+    Httui_lang.Analyze.completion_at ~shapes ~values arr_doc arr_blocks
+      ~offset:(after needle)
+  in
+  check "an array level completes its first index, typed by the element"
+    (arr_items "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.field_type))
+    = [ ("0", Some "object") ]);
+  let item_v sku = V.Object_ [ ("sku", V.String sku) ] in
+  let many n =
+    [
+      ( "req1",
+        ( V.Object_
+            [
+              ( "body",
+                V.Object_
+                  [
+                    ( "items",
+                      V.Array_ (List.init n (fun j -> item_v (string_of_int j)))
+                    );
+                  ] );
+            ],
+          "success" ) );
+    ]
+  in
+  check "an array level completes the stored array's real indices"
+    (arr_items ~values:(many 3) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "0"; "1"; "2" ]);
+  check "index items sort numerically"
+    ( arr_items ~values:(many 12) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.sort_text)
+    |> fun l -> List.sort compare l = l && List.nth l 10 = Some "000010" );
+  check "index items are capped"
+    (List.length (arr_items ~values:(many 80) "a={{req1.response.body.items.")
+    = Httui_lang.Analyze.max_index_items);
+  check "a numeric segment completes the element's fields"
+    (arr_items "b={{req1.response.body.items.0."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "sku" ]);
+  check "a bracket index completes the element's fields"
+    (arr_items "c={{req1.response.body.items[0]."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.label)
+    = [ "sku" ]);
+  (* closed refs only: unclosed ones above would swallow the line *)
+  let idx_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /d?d={{req1.response.body.items.1.sku}}\n\
+     ```\n"
+  in
+  let idx_blocks = Httui_lang.Fence_scanner.scan idx_doc in
+  check "a numeric segment raises no diagnostic"
+    (Httui_lang.Analyze.diagnostics ~shapes idx_blocks = []);
+  check "hover on a numeric segment shows the element"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes ~values:(many 3) idx_blocks
+         ~offset:(find_in idx_doc "1.sku")
+     with
+    | Some h ->
+        has_sub h.markdown "items.1** — object" && has_sub h.markdown "`sku`"
+    | None -> false);
+  check "hover past a numeric segment shows that element's value"
+    (match
+       Httui_lang.Analyze.hover_at ~shapes ~values:(many 3) idx_blocks
+         ~offset:(find_in idx_doc "sku}}")
+     with
+    | Some h -> has_sub h.markdown "last value: `\"1\"`"
+    | None -> false);
 
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
