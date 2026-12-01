@@ -23,7 +23,9 @@ type t = {
   t_start : int;  (** doc-absolute byte range *)
   t_stop : int;
   kind : kind;
-  unresolved : bool;  (** ref with path whose alias is not in scope *)
+  unresolved : bool;
+      (** ref with path whose alias is not in scope, or a bare key that is
+          neither an alias in scope nor a variable of the active environment *)
   declaration : bool;  (** [alias=...] declaration site in the info string *)
   secret : bool;  (** env var whose value is keychain-backed (is_secret) *)
 }
@@ -177,7 +179,9 @@ let of_blocks ?(env_keys = []) blocks =
                    t_start = r.name_start;
                    t_stop = r.name_stop;
                    kind = name_kind;
-                   unresolved = (is_prev || r.has_path) && not known;
+                   unresolved =
+                     ((is_prev || r.has_path) && not known)
+                     || Analyze.unknown_variable ~env_keys ~scope r;
                    declaration = false;
                    secret =
                      name_kind = Env_var

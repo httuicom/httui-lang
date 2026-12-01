@@ -93,6 +93,7 @@ let publish_diagnostics uri text =
   in
   let diagnostics =
     Httui_lang.Analyze.diagnostics ~shapes ~values
+      ~env_keys:(Env_store.keys_for ~file_path:(T.DocumentUri.to_path uri))
       ~sql_tables_for:(fun connection_id ->
         Sql_schema_store.tables_for ~connection_id)
       blocks

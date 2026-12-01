@@ -220,6 +220,60 @@ let () =
      Httui_lang.Analyze.env_value_preview v
      = String.make 79 'x' ^ "\xe2\x80\xa6");
 
+  (* a bare key that is neither an env var nor an alias in scope is
+     flagged only when an environment is active *)
+  let unk_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{BASE_URL}}/{{req1}}/{{GHOST}}/{{later}}\n\
+     ```\n\n\
+     ```http alias=later\n\
+     GET /v\n\
+     ```\n"
+  in
+  let unk_blocks = Httui_lang.Fence_scanner.scan unk_doc in
+  let unk_env = [ ("BASE_URL", false) ] in
+  let unk_text (d : Httui_lang.Analyze.diagnostic) =
+    String.sub unk_doc d.start_ (d.stop_ - d.start_)
+  in
+  check "unknown variables are warnings when an environment is active"
+    (match Httui_lang.Analyze.diagnostics ~env_keys:unk_env unk_blocks with
+    | [ a; b ] ->
+        unk_text a = "GHOST"
+        && unk_text b = "later"
+        && a.severity = Httui_lang.Analyze.Warning
+        && has a.message "Unknown variable 'GHOST'"
+    | _ -> false);
+  check "bare keys are not checked without an active environment"
+    (Httui_lang.Analyze.diagnostics unk_blocks = []);
+  let unresolved_names toks =
+    List.filter_map
+      (fun (t : Httui_lang.Semantic_tokens.t) ->
+        if t.unresolved then
+          Some (String.sub unk_doc t.t_start (t.t_stop - t.t_start))
+        else None)
+      toks
+  in
+  check "unknown variables paint as unresolved"
+    (unresolved_names
+       (Httui_lang.Semantic_tokens.of_blocks ~env_keys:unk_env unk_blocks)
+    = [ "GHOST"; "later" ]);
+  check "bare keys never paint as unresolved without an environment"
+    (unresolved_names (Httui_lang.Semantic_tokens.of_blocks unk_blocks) = []);
+  check "hover names an unknown variable"
+    (match
+       Httui_lang.Analyze.hover_at ~env_keys:unk_env ~env_name:"dev" unk_blocks
+         ~offset:
+           (let rec go i =
+              if String.sub unk_doc i 5 = "GHOST" then i else go (i + 1)
+            in
+            go 0)
+     with
+    | Some h -> has h.markdown "unknown variable" && has h.markdown "`dev`"
+    | None -> false);
+
   (* --- semantic tokens --- *)
   let toks = Httui_lang.Semantic_tokens.of_blocks blocks in
   (* per block: fence lang + [alias=] info + alias declaration + method;

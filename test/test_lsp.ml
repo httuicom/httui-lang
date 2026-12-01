@@ -1299,6 +1299,20 @@ let () =
         = [ "email"; "id" ]
     | _ -> false);
 
+  (* --- an unknown bare key is flagged while an environment is active --- *)
+  let unknown_diags =
+    open_doc "unknown.md" "```http alias=u\nGET {{BASE_URL}}/{{NOPE}}\n```\n"
+  in
+  check "an unknown variable is a warning under an active environment"
+    (match unknown_diags with
+    | [ d ] -> (
+        member "severity" d = Some (`Int 2)
+        &&
+        match member "message" d with
+        | Some (`String m) -> contains m "Unknown variable 'NOPE'"
+        | _ -> false)
+    | _ -> false);
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

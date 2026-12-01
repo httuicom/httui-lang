@@ -1,8 +1,10 @@
 (* Reference analysis over a list of blocks: scope, diagnostics, hover
    and completion. Blocks can only reference aliases declared in blocks
    ABOVE them in the document (DAG by construction). A bare [{{KEY}}]
-   (no dot path) may be an environment variable, which this layer cannot
-   verify — it is never flagged.
+   (no dot path) may be an environment variable: it is flagged only when
+   the caller supplies the active environment's keys and it is neither one
+   of them nor an alias in scope — with no active environment there is
+   nothing to check it against.
 
    [shapes] maps an alias to the inferred shape of its last successful
    response (supplied by the caller; this layer never performs IO).
@@ -234,8 +236,16 @@ let sql_ref_diagnostics ~tables ~resolve_type (b : Block.t) =
                 }
           | _ -> None))
 
-let diagnostics ?(shapes = []) ?(values = []) ?(sql_tables_for = fun _ -> [])
-    blocks =
+(* a bare [{{KEY}}] that resolves nowhere: there is an active environment
+   ([env_keys] non-empty), and KEY is neither one of its variables nor an
+   alias in scope *)
+let unknown_variable ~env_keys ~scope (r : Refs.occurrence) =
+  (not r.has_path) && r.name <> prev_name && env_keys <> []
+  && (not (List.mem_assoc r.name env_keys))
+  && not (List.mem_assoc r.name scope)
+
+let diagnostics ?(shapes = []) ?(values = []) ?(env_keys = [])
+    ?(sql_tables_for = fun _ -> []) blocks =
   List.concat
     (List.mapi
        (fun i (b : Block.t) ->
@@ -262,6 +272,18 @@ let diagnostics ?(shapes = []) ?(values = []) ?(sql_tables_for = fun _ -> [])
                          severity = Error;
                        }
                    else typo_check ()
+                 else if unknown_variable ~env_keys ~scope r then
+                   Some
+                     {
+                       start_ = r.name_start;
+                       stop_ = r.name_stop;
+                       message =
+                         Printf.sprintf
+                           "Unknown variable '%s' — not in the active \
+                            environment and no block above declares alias=%s"
+                           r.name r.name;
+                       severity = Warning;
+                     }
                  else if not r.has_path then None
                  else if not (List.mem_assoc r.name scope) then
                    Some
@@ -567,6 +589,14 @@ let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                     | false, None ->
                         Printf.sprintf "**%s** — environment variable %s"
                           r.name source)
+                | false, None, None when env_keys <> [] ->
+                    Printf.sprintf
+                      "**%s** — unknown variable (not in %s, no block above \
+                       declares it)"
+                      r.name
+                      (match env_name with
+                      | Some env -> Printf.sprintf "`%s`" env
+                      | None -> "the active environment")
                 | false, None, None ->
                     Printf.sprintf
                       "**%s** — environment variable or block alias (resolved \
