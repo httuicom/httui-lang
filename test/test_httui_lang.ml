@@ -81,8 +81,15 @@ let () =
 
   (* --- diagnostics --- *)
   let diags = Httui_lang.Analyze.diagnostics blocks in
-  check "one diagnostic (ghost)" (List.length diags = 1);
-  (match diags with
+  (* [{{req1.body.id}}] skips the canonical [response] segment *)
+  let errors =
+    List.filter
+      (fun (d : Httui_lang.Analyze.diagnostic) ->
+        d.severity = Httui_lang.Analyze.Error)
+      diags
+  in
+  check "one error (ghost) and one warning (req1)" (List.length diags = 2);
+  (match errors with
   | [ d ] ->
       check "diagnostic targets ghost"
         (String.sub doc d.start_ (d.stop_ - d.start_) = "ghost");
@@ -122,13 +129,26 @@ let () =
       check "hover on unknown alias"
         (String.length h.markdown > 0 && String.sub doc h.h_start 2 = "{{")
   | None -> check "hover on unknown alias" false);
-  let req1_off = b2.content_offset + 35 in
-  (match Httui_lang.Analyze.hover_at blocks ~offset:req1_off with
+  let canonical_doc =
+    "```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     ```http alias=req2\n\
+     GET /{{req1.response.body.id}}\n\
+     ```\n"
+  in
+  (match
+     Httui_lang.Analyze.hover_at
+       (Httui_lang.Fence_scanner.scan canonical_doc)
+       ~offset:
+         (String.length
+            "```http alias=req1\nGET /u\n```\n\n```http alias=req2\nGET /{{r")
+   with
   | Some h ->
       check "hover on declared alias mentions line"
         (String.length h.markdown > 0
         &&
-        let needle = "line 3" in
+        let needle = "line 1" in
         let rec has i =
           i + String.length needle <= String.length h.markdown
           && (String.sub h.markdown i (String.length needle) = needle
@@ -1032,6 +1052,89 @@ let () =
     (prose_hover "id}}\n```" = "");
   check "prose hover needs the document text"
     (prose_hover ~with_doc:false "BASE_URL" = "");
+
+  (* --- the canonical form is {{alias.response.<path>}}: a path that skips
+     [response] gets a fix, not a field-not-found nor an envelope value --- *)
+  let resp_doc =
+    "```http alias=req\n\
+     GET /u\n\
+     ```\n\n\
+     ```db-postgres alias=q\n\
+     SELECT 1\n\
+     ```\n\n\
+     ```shell alias=sh\n\
+     echo\n\
+     ```\n\n\
+     ```http alias=use\n\
+     GET /{{req.body.items[0].sku}}/{{req.status}}/{{req.nope}}\n\
+     X-A: {{q.results}} {{q.status}} {{sh.stdout}} {{$prev.exit_code}}\n\
+     ```\n"
+  in
+  let resp_blocks = Httui_lang.Fence_scanner.scan resp_doc in
+  let tui_http =
+    S.Object_
+      [
+        ("status", S.Scalar "number");
+        ( "body",
+          S.Object_
+            [
+              ( "items",
+                S.Array_ (Some (S.Object_ [ ("sku", S.Scalar "string") ])) );
+            ] );
+      ]
+  in
+  let resp_diags ?(shapes = []) () =
+    Httui_lang.Analyze.diagnostics ~shapes resp_blocks
+    |> List.map (fun (d : Httui_lang.Analyze.diagnostic) ->
+        (String.sub resp_doc d.start_ (d.stop_ - d.start_), d.message))
+  in
+  check "without a shape, response fields used without response are flagged"
+    (resp_diags ()
+    = [
+        ("body", "Missing `response`: use {{req.response.body.items[0].sku}}");
+        ("status", "Missing `response`: use {{req.response.status}}");
+        ("results", "Missing `response`: use {{q.response.results}}");
+      ]);
+  check "with a shape, a path that resolves under response is flagged"
+    (resp_diags ~shapes:[ ("req", tui_http) ] ()
+    |> List.filter (fun (_, m) -> has_sub m "Missing `response`")
+    |> List.map fst
+    = [ "body"; "status"; "results" ]);
+  check "with a shape, a path that resolves nowhere stays field-not-found"
+    (List.exists
+       (fun (t, m) -> t = "nope" && has_sub m "not found")
+       (resp_diags ~shapes:[ ("req", tui_http) ] ()));
+  let desktop_http = S.Object_ [ ("status_code", S.Scalar "number") ] in
+  check "the envelope status stays valid when the response has none"
+    (not
+       (List.exists
+          (fun (t, _) -> t = "status")
+          (resp_diags ~shapes:[ ("req", desktop_http) ] ())));
+  let resp_hover ?(shapes = []) ?(values = []) needle =
+    match
+      Httui_lang.Analyze.hover_at ~shapes ~values resp_blocks
+        ~offset:(find_in resp_doc needle)
+    with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  let req_vals =
+    [ ("req", (V.Object_ [ ("status", V.Number "200") ], "success")) ]
+  in
+  check "hover on a ref without response shows the fix, not the envelope value"
+    (let md =
+       resp_hover ~shapes:[ ("req", tui_http) ] ~values:req_vals "status}}"
+     in
+     has_sub md "missing `response`: use `{{req.response.status}}`"
+     && not (has_sub md "success"));
+  check "hover without a shape shows the fix too"
+    (has_sub (resp_hover "body.items")
+       "use `{{req.response.body.items[0].sku}}`");
+  check "shell refs and $prev never need response"
+    (not
+       (List.exists
+          (fun (t, _) -> t = "stdout" || t = "exit_code")
+          (resp_diags ~shapes:[ ("req", tui_http) ] ())));
 
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in

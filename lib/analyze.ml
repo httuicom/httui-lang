@@ -116,6 +116,54 @@ let segments_of (b : Block.t) (r : Refs.occurrence) =
       (String.sub b.content (s - b.content_offset) (e - s), (s, e)))
     r.path_segments
 
+(* Fields a response has, for the [response]-less check when no shape is
+   stored: the http result the executors write, and the db one. *)
+let http_response_fields =
+  [
+    "body";
+    "status";
+    "status_code";
+    "status_text";
+    "headers";
+    "cookies";
+    "size_bytes";
+    "elapsed_ms";
+    "timing";
+  ]
+
+let db_response_fields = [ "results"; "messages"; "stats"; "plan" ]
+
+(* The canonical ref form is [{{alias.response.<path>}}]: a named http/db ref
+   navigates a {response, status} envelope. [Some fixed] (the corrected ref
+   body) when the path skips [response] and would resolve under it —
+   against the inferred shape when there is one, else when its first
+   segment is a field responses have. Shell refs and [$prev] root at the
+   result itself, so they never miss it. The envelope's own [status] stays
+   valid only when the response has no field of that name. *)
+let missing_response ~shapes ~values ~blocks ~index ~scope (r : Refs.occurrence)
+    segs =
+  match (segs, decl_of ~blocks ~index ~scope r.name) with
+  | first :: _, Some (decl : Block.t)
+    when first <> "response" && r.name <> prev_name && not (Block.is_shell decl)
+    ->
+      let resolves =
+        match typed_ctx ~shapes ~values ~blocks ~index ~scope r.name with
+        | Some ctx -> (
+            match ctx.resolve ("response" :: segs) with
+            | Shape.Found _ -> true
+            | _ -> false)
+        | None ->
+            List.mem first
+              (if Block.is_db decl then db_response_fields
+               else http_response_fields)
+      in
+      let n = String.length r.name in
+      if resolves then
+        Some
+          (r.name ^ ".response" ^ String.sub r.text n (String.length r.text - n))
+      else None
+  | _ -> None
+
 let path_until segs ~index name =
   String.concat "."
     (name :: (List.filteri (fun j _ -> j < index) segs |> List.map fst))
@@ -297,7 +345,24 @@ let diagnostics ?(shapes = []) ?(values = []) ?(env_keys = [])
                            r.name r.name;
                        severity = Error;
                      }
-                 else typo_check ())
+                 else
+                   let segs = segments_of b r in
+                   match
+                     missing_response ~shapes ~values ~blocks ~index:i ~scope r
+                       (List.map fst segs)
+                   with
+                   | Some fixed ->
+                       let start_, stop_ = snd (List.hd segs) in
+                       Some
+                         {
+                           start_;
+                           stop_;
+                           message =
+                             Printf.sprintf "Missing `response`: use {{%s}}"
+                               fixed;
+                           severity = Warning;
+                         }
+                   | None -> typo_check ())
            in
            let sql_diags =
              match Block.connection_id b with
@@ -576,9 +641,25 @@ let hover_at ?doc ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                 | None -> "")
             | None -> ""
           in
-          match typed_hover with
-          | Some h -> h
-          | None when r.name = prev_name ->
+          (* a path that skips [response] resolves to nothing at run time:
+             say so instead of typing it against the envelope *)
+          let fix =
+            if r.has_path then
+              missing_response ~shapes ~values ~blocks ~index:i ~scope r
+                (List.map fst (segments_of b r))
+            else None
+          in
+          match (fix, typed_hover) with
+          | Some fixed, _ ->
+              {
+                h_start = r.ref_start;
+                h_stop = r.ref_stop;
+                markdown =
+                  Printf.sprintf "**{{%s}}** — missing `response`: use `{{%s}}`"
+                    r.text fixed;
+              }
+          | None, Some h -> h
+          | None, None when r.name = prev_name ->
               let markdown =
                 match prev_decl blocks ~index:i with
                 | Some (decl : Block.t) ->
@@ -597,7 +678,7 @@ let hover_at ?doc ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
                 h_stop = r.ref_stop;
                 markdown = markdown ^ value_line;
               }
-          | None ->
+          | None, None ->
               let markdown =
                 match
                   ( r.has_path,

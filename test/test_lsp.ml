@@ -192,14 +192,23 @@ let () =
     | Some (`List l) -> l
     | _ -> []
   in
-  check "one diagnostic for ghost" (List.length diags = 1);
+  let message_of d =
+    match member "message" d with Some (`String m) -> m | _ -> ""
+  in
+  (* the second is [{{req1.body.id}}], which skips [response] *)
+  check "an error for ghost and a warning for req1" (List.length diags = 2);
   check "diagnostic message names ghost"
-    (match List.nth_opt diags 0 with
-    | Some d -> (
-        match member "message" d with
-        | Some (`String m) -> contains m "ghost"
-        | _ -> false)
-    | None -> false);
+    (List.exists
+       (fun d ->
+         member "severity" d = Some (`Int 1) && contains (message_of d) "ghost")
+       diags);
+  check "a ref without response says how to write it, before any run"
+    (List.exists
+       (fun d ->
+         member "severity" d = Some (`Int 2)
+         && contains (message_of d)
+              "Missing `response`: use {{req1.response.body.id}}")
+       diags);
 
   (* hover over ghost (line 7, character 21) *)
   send
@@ -658,17 +667,18 @@ let () =
     | Some (`List l) -> l
     | _ -> []
   in
-  (* doc_bad's [{{req1.body.id}}] skips the [response] envelope segment,
-     so the fresh shape turns it into a field warning next to the ghost
-     error *)
-  check "shape adds a field warning" (List.length rdiags = 2);
-  check "field warning is severity warning with message"
+  (* doc_bad's [{{req1.body.id}}] skips the [response] envelope segment;
+     the fresh shape confirms the path resolves under it *)
+  check "shape keeps one warning next to the ghost error"
+    (List.length rdiags = 2);
+  check "the shape-backed warning says how to write the ref"
     (List.exists
        (fun d ->
          member "severity" d = Some (`Int 2)
          &&
          match member "message" d with
-         | Some (`String m) -> contains m "not found"
+         | Some (`String m) ->
+             contains m "Missing `response`: use {{req1.response.body.id}}"
          | _ -> false)
        rdiags);
 
@@ -1390,6 +1400,39 @@ let () =
      '{\"body\":{\"n\":5}}')";
   check "hover on a block ref in prose shows the block's last value"
     (contains (hover_text "prose.md" 112 6 27) "last value: `5`");
+
+  (* --- {{req.status}} on a response that has a status: the fix, never the
+     envelope's "success" --- *)
+  db_exec
+    "INSERT INTO block_schema_cache VALUES ('resp.md', 'req', \
+     '{\"status\":\"number\",\"body\":{\"id\":\"number\"}}', 1, '')";
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('resp.md', 'h', 'req', 'success', \
+     '{\"status\":200,\"body\":{\"id\":1}}')";
+  let resp_diags =
+    open_doc "resp.md"
+      "```http alias=req\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{req.status}}/{{req.response.status}}\n\
+       ```\n"
+  in
+  check "a ref without response gets one warning with the fix"
+    (match resp_diags with
+    | [ d ] -> (
+        member "severity" d = Some (`Int 2)
+        &&
+        match member "message" d with
+        | Some (`String m) -> contains m "use {{req.response.status}}"
+        | _ -> false)
+    | _ -> false);
+  let short = hover_text "resp.md" 113 5 13 in
+  check "hover on {{req.status}} shows the fix, not the envelope value"
+    (contains short "missing `response`" && not (contains short "success"));
+  check "hover on {{req.response.status}} shows the response value"
+    (contains (hover_text "resp.md" 114 5 35) "last value: `200`");
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
