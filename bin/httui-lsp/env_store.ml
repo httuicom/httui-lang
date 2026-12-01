@@ -162,9 +162,9 @@ let vars_of_file path =
           | _ -> acc)
         s []
 
-(** The document's active environment name and the literal values of its
-    [vars] ([.local.toml] wins over the shared file); [(None, [])] when the doc
-    is outside a vault or no env is active. [secrets] never appear. *)
+(** The document's active environment name and the literal values of its [vars]
+    ([.local.toml] wins over the shared file); [(None, [])] when the doc is
+    outside a vault or no env is active. [secrets] never appear. *)
 let vars_for ~file_path =
   let file_path = strip_drive_slash file_path in
   match find_vault_root (Filename.dirname file_path) with
