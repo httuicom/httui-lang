@@ -340,8 +340,10 @@ let on_completion (r : Jsonrpc.Request.t) =
         |> List.map (fun (it : Httui_lang.Analyze.completion_item) ->
             match it.field_type with
             | Some type_ ->
+                (* the last value says more than its type, when stored *)
                 T.CompletionItem.create ~label:it.label
-                  ~kind:T.CompletionItemKind.Field ~detail:type_
+                  ~kind:T.CompletionItemKind.Field
+                  ~detail:(Option.value it.value_hint ~default:type_)
                   ?sortText:it.sort_text ()
             | None ->
                 if it.is_env then
@@ -355,9 +357,11 @@ let on_completion (r : Jsonrpc.Request.t) =
                   T.CompletionItem.create ~label:it.label
                     ~kind:T.CompletionItemKind.Variable
                     ~detail:
-                      (match it.block_lang with
-                      | Some lang -> "block alias · " ^ lang
-                      | None -> "block alias")
+                      (String.concat " · "
+                         ([ "block alias" ]
+                         @ Option.to_list it.block_lang
+                         @ [ (if it.has_result then "cached" else "no result") ]
+                         ))
                     ())
       in
       (* Outside a `{{ref}}`, a db block offers schema-aware SQL completion. *)

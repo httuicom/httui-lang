@@ -819,6 +819,46 @@ let () =
     | Some h -> has_sub h.markdown "last value: `\"1\"`"
     | None -> false);
 
+  (* --- completion details: value hints and result state --- *)
+  check "value hints render scalars as themselves"
+    (List.map V.hint [ V.Null; V.Bool true; V.Number "42"; V.String "select" ]
+    = [ "null"; "true"; "42"; "\"select\"" ]);
+  check "value hints render containers by size"
+    (List.map V.hint
+       [
+         V.Array_ [ V.Null; V.Null ];
+         V.Object_ [ ("a", V.Null) ];
+         V.Object_ [ ("a", V.Null); ("b", V.Null) ];
+       ]
+    = [ "Array(2)"; "{1 key}"; "{2 keys}" ]);
+  check "value hints cut long strings on a character boundary"
+    (V.hint ~max_chars:3 (V.String "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9")
+     = "\"\xc3\xa9\xc3\xa9\xe2\x80\xa6\""
+    && V.hint ~max_chars:3 (V.String "abc") = "\"abc\"");
+  let hinted =
+    Httui_lang.Analyze.completion_at ~shapes ~values:vals compl_doc compl_blocks
+      ~offset:dot
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.value_hint))
+  in
+  check "field items carry their last value's hint"
+    (List.assoc_opt "id" hinted = Some (Some "7")
+    && List.assoc_opt "name" hinted = Some None);
+  check "index items carry each element's hint"
+    (arr_items ~values:(many 2) "a={{req1.response.body.items."
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) -> i.value_hint)
+    = [ Some "{1 key}"; Some "{1 key}" ]);
+  let alias_items ?(values = []) ?(shapes = []) () =
+    Httui_lang.Analyze.completion_at ~shapes ~values doc blocks
+      ~offset:after_open
+    |> List.map (fun (i : Httui_lang.Analyze.completion_item) ->
+        (i.label, i.has_result))
+  in
+  check "alias items know whether a result is stored"
+    (alias_items () = [ ("req1", false) ]
+    && alias_items ~values:vals () = [ ("req1", true) ]
+    && alias_items ~shapes () = [ ("req1", true) ]);
+
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
   let p = Httui_lang.Doc_position.of_offset mdoc 5 in

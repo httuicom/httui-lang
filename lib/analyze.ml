@@ -591,6 +591,10 @@ type completion_item = {
   sort_text : string option;
       (** sort key when the label's order is not the wanted one (array indices
           sort numerically) *)
+  value_hint : string option;
+      (** short preview of the item's value in the last stored result
+          ([Json_value.hint]), for field and index items *)
+  has_result : bool;  (** a block alias item whose block has a stored result *)
 }
 
 (* array levels offer at most this many indices *)
@@ -680,7 +684,7 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
               with
               | None -> []
               | Some ctx -> (
-                  let item ?sort_text label shape =
+                  let item ?sort_text ?value label shape =
                     {
                       label;
                       is_env = false;
@@ -688,12 +692,17 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                       field_type = Some (Shape.type_name shape);
                       block_lang = None;
                       sort_text;
+                      value_hint = Option.map Json_value.hint value;
+                      has_result = false;
                     }
                   in
                   match ctx.level segments with
                   | None -> []
                   | Some (Shape.Fields fields) ->
-                      List.map (fun (k, s) -> item k s) fields
+                      List.map
+                        (fun (k, s) ->
+                          item ?value:(ctx.value (segments @ [ k ])) k s)
+                        fields
                   | Some (Shape.Elements el) ->
                       (* the stored array's real indices when there is one,
                          else the first index of the sampled element *)
@@ -701,12 +710,12 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                         match ctx.value segments with
                         | Some (Json_value.Array_ (_ :: _ as items)) ->
                             List.filteri (fun j _ -> j < max_index_items) items
-                            |> List.map Shape.of_value
-                        | _ -> [ el ]
+                            |> List.map (fun v -> (Shape.of_value v, Some v))
+                        | _ -> [ (el, None) ]
                       in
                       List.mapi
-                        (fun j s ->
-                          item ~sort_text:(Printf.sprintf "%06d" j)
+                        (fun j (s, value) ->
+                          item ~sort_text:(Printf.sprintf "%06d" j) ?value
                             (string_of_int j) s)
                         elements))
           | None ->
@@ -719,6 +728,9 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                     field_type = None;
                     block_lang = Some decl.lang;
                     sort_text = None;
+                    value_hint = None;
+                    has_result =
+                      List.mem_assoc a values || List.mem_assoc a shapes;
                   })
                 scope
               @ List.map
@@ -730,5 +742,7 @@ let completion_at ?(env_keys = []) ?(shapes = []) ?(values = []) doc blocks
                       field_type = None;
                       block_lang = None;
                       sort_text = None;
+                      value_hint = None;
+                      has_result = false;
                     })
                   env_keys))

@@ -939,7 +939,8 @@ let () =
        (fun i ->
          label_of i = "q"
          && member "detail" i
-            = Some (`String "block alias \xc2\xb7 db-postgres"))
+            = Some
+                (`String "block alias \xc2\xb7 db-postgres \xc2\xb7 no result"))
        in_shell);
   let in_bare_db = complete_at 83 11 28 in
   check "a ref inside a bare db block offers aliases, not SQL"
@@ -1239,6 +1240,44 @@ let () =
         && List.for_all (fun i -> member "kind" i = Some (`Int 5)) items
         && member "sortText" (List.hd items) = Some (`String "000000")
     | _ -> false);
+
+  (* --- completion details preview the stored value; alias items say
+     whether the block has a result --- *)
+  let _ =
+    open_doc ~version:2 "arr.md"
+      "```http alias=list\n\
+       GET /u\n\
+       ```\n\n\
+       ```http alias=idle\n\
+       GET /v\n\
+       ```\n\n\
+       ```http alias=x\n\
+       GET /{{list.response.body.items.\n\
+       GET /{{list.response.body.items.1.\n\
+       GET /{{\n\
+       ```\n"
+  in
+  let details_at id line character =
+    match at "arr.md" id "textDocument/completion" line character with
+    | Some (`List items) ->
+        List.map
+          (fun i ->
+            match (member "label" i, member "detail" i) with
+            | Some (`String l), Some (`String d) -> (l, d)
+            | _ -> ("", ""))
+          items
+    | _ -> []
+  in
+  check "index items preview each element"
+    (details_at 106 9 32 = [ ("0", "{1 key}"); ("1", "{1 key}") ]);
+  check "field items preview their last value"
+    (details_at 107 10 34 = [ ("sku", "\"b\"") ]);
+  let alias_details = details_at 108 11 7 in
+  check "alias items say whether the block has a result"
+    (List.assoc_opt "list" alias_details
+     = Some "block alias \xc2\xb7 http \xc2\xb7 cached"
+    && List.assoc_opt "idle" alias_details
+       = Some "block alias \xc2\xb7 http \xc2\xb7 no result");
 
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in

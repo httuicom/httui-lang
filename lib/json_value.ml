@@ -133,3 +133,26 @@ let preview ?(max_len = 120) value =
   if Buffer.length buf > max_len then full := false;
   let s = Buffer.contents buf in
   if !full then s else utf8_prefix s max_len ^ "…"
+
+(* One short word for a completion detail, like the desktop popup shows:
+   a scalar as itself (a string cut to [max_chars] characters), a
+   container by its size. *)
+let hint ?(max_chars = 40) = function
+  | Null -> "null"
+  | Bool b -> string_of_bool b
+  | Number n -> n
+  | String s -> (
+      (* byte offset of the character after the first [n], when [s] has
+         more than [n] characters *)
+      let rec offset_after i n =
+        if i >= String.length s then None
+        else if Char.code s.[i] land 0xC0 = 0x80 then offset_after (i + 1) n
+        else if n = 0 then Some i
+        else offset_after (i + 1) (n - 1)
+      in
+      match (offset_after 0 max_chars, offset_after 0 (max_chars - 1)) with
+      | Some _, Some cut -> quote (String.sub s 0 cut ^ "…")
+      | _ -> quote s)
+  | Array_ items -> Printf.sprintf "Array(%d)" (List.length items)
+  | Object_ [ _ ] -> "{1 key}"
+  | Object_ fields -> Printf.sprintf "{%d keys}" (List.length fields)
