@@ -1,7 +1,9 @@
 (* Read-only access to the latest successful response per (file, alias),
    feeding hover value previews. Metadata is scanned first and the body
    fetched per matching row; bodies above the size cap are skipped so
-   hover latency stays flat. *)
+   hover latency stays flat. "Latest" is the last execution: a re-run of
+   unchanged content updates its existing row in place, so the row id
+   only breaks ties within the same second. *)
 
 let size_cap = 524_288
 
@@ -9,7 +11,7 @@ let meta_query =
   let open Caqti_request.Infix in
   (Caqti_type.unit ->* Caqti_type.(t3 int string string))
     "SELECT id, file_path, alias FROM block_results WHERE alias IS NOT NULL \
-     AND status = 'success' ORDER BY id DESC"
+     AND status = 'success' ORDER BY executed_at DESC, id DESC"
 
 let body_query =
   let open Caqti_request.Infix in
