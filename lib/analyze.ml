@@ -505,9 +505,53 @@ let env_value_preview ?(max_len = 80) v =
    [is_secret] from storage). [env_values] holds the literal values of the
    active env's non-secret vars and [env_name] that env's name; secret
    values never reach this layer. *)
-let hover_at ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
+(* The prose line under [offset] as a pseudo block, with the index its refs
+   resolve from (the blocks above it); [None] inside any fence — a
+   non-executable fence included — or on a fence line. *)
+let prose_at doc blocks ~offset =
+  if
+    offset < 0
+    || offset > String.length doc
+    || block_index_at blocks ~offset <> None
+  then None
+  else
+    let start = Doc_position.line_start_before doc offset in
+    let stop =
+      match String.index_from_opt doc start '\n' with
+      | Some e -> e
+      | None -> String.length doc
+    in
+    let line = String.sub doc start (stop - start) in
+    if Fence_scanner.fence_prefix line <> None then None
+    else
+      let index =
+        List.length
+          (List.filter (fun (b : Block.t) -> b.content_offset <= offset) blocks)
+      in
+      Some
+        ( index,
+          {
+            Block.lang = "";
+            lang_offset = start;
+            alias = None;
+            alias_offset = None;
+            info = [];
+            info_tokens = [];
+            content = line;
+            content_offset = start;
+            open_line = 0;
+          } )
+
+(* [doc] enables hover on refs in prose (outside every fence): they show
+   the same information, resolved against the blocks above. *)
+let hover_at ?doc ?(env_keys = []) ?env_name ?(env_values = []) ?(shapes = [])
     ?(values = []) blocks ~offset =
-  match executable_block_at blocks ~offset with
+  let target =
+    match executable_block_at blocks ~offset with
+    | Some _ as found -> found
+    | None -> Option.bind doc (fun doc -> prose_at doc blocks ~offset)
+  in
+  match target with
   | None -> None
   | Some (i, b) ->
       Refs.of_block b

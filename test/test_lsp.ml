@@ -1373,6 +1373,24 @@ let () =
     && List.mem (5, 14, 4, "keyword") decoded
     && List.mem (5, 0, 1, "operator") decoded);
 
+  (* --- refs in prose hover like refs in blocks --- *)
+  let _ =
+    open_doc "prose.md"
+      "Base is {{BASE_URL}}.\n\n\
+       ```http alias=r\n\
+       GET /u\n\
+       ```\n\n\
+       Last n: {{r.response.body.n}}\n"
+  in
+  check "hover on an env var in prose shows its value"
+    (contains (hover_text "prose.md" 111 0 12) "`https://api.example.com`");
+  db_exec
+    "INSERT INTO block_results (file_path, block_hash, alias, status, \
+     response) VALUES ('prose.md', 'h', 'r', 'success', \
+     '{\"body\":{\"n\":5}}')";
+  check "hover on a block ref in prose shows the block's last value"
+    (contains (hover_text "prose.md" 112 6 27) "last value: `5`");
+
   send_to c3 (req 9 "shutdown");
   let _ = recv_result c3 9 in
   send_to c3 (notif "exit");

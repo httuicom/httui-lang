@@ -287,7 +287,7 @@ let on_hover (r : Jsonrpc.Request.t) =
       let file_path = T.DocumentUri.to_path p.textDocument.uri in
       let env_name, env_values = Env_store.vars_for ~file_path in
       match
-        Httui_lang.Analyze.hover_at
+        Httui_lang.Analyze.hover_at ~doc:text
           ~env_keys:(Env_store.keys_for ~file_path)
           ?env_name ~env_values
           ~shapes:(shapes_for_uri p.textDocument.uri)

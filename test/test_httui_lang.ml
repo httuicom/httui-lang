@@ -992,6 +992,47 @@ let () =
     && alias_items ~values:vals () = [ ("req1", true) ]
     && alias_items ~shapes () = [ ("req1", true) ]);
 
+  (* --- hover on refs in prose, resolved against the blocks above --- *)
+  let prose_doc =
+    "Intro {{BASE_URL}}\n\n\
+     ```http alias=req1\n\
+     GET /u\n\
+     ```\n\n\
+     See {{req1.response.body.id}} and {{later.x}}\n\n\
+     ```json\n\
+     {{req1.response.body.id}}\n\
+     ```\n\n\
+     ```http alias=later\n\
+     GET /v\n\
+     ```\n"
+  in
+  let prose_blocks = Httui_lang.Fence_scanner.scan prose_doc in
+  let prose_hover ?(with_doc = true) needle =
+    let offset = find_in prose_doc needle in
+    match
+      if with_doc then
+        Httui_lang.Analyze.hover_at ~doc:prose_doc
+          ~env_keys:[ ("BASE_URL", false) ]
+          ~env_name:"dev"
+          ~env_values:[ ("BASE_URL", "https://x.dev") ]
+          ~shapes ~values:vals prose_blocks ~offset
+      else Httui_lang.Analyze.hover_at ~shapes ~values:vals prose_blocks ~offset
+    with
+    | Some h -> h.markdown
+    | None -> ""
+  in
+  check "hover on an env var in prose shows its value"
+    (has_sub (prose_hover "BASE_URL") "`https://x.dev`");
+  check "hover on a block ref in prose is typed by the block above"
+    (let md = prose_hover "id}} and" in
+     has_sub md "`number`" && has_sub md "last value: `7`");
+  check "a prose ref only sees the blocks above it"
+    (has_sub (prose_hover "later.x") "unknown block alias");
+  check "no prose hover inside a non-executable fence"
+    (prose_hover "id}}\n```" = "");
+  check "prose hover needs the document text"
+    (prose_hover ~with_doc:false "BASE_URL" = "");
+
   (* --- positions (UTF-16 with multibyte) --- *)
   let mdoc = "caf\xc3\xa9 {{x}}\n" in
   let p = Httui_lang.Doc_position.of_offset mdoc 5 in
